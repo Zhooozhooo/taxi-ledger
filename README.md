@@ -1,8 +1,17 @@
-# Taxi Ledger 3.2.5
+# Taxi Ledger 4.0
 
 PWA statica per gestire incassi, spese, ferie, proiezioni e accantonamenti fiscali di un'attività taxi.
 
-## Aggiornamento 3.2.5
+## Aggiornamento 4.0
+
+- nuova tipologia **Contanti**, sempre conteggiata nella base imponibile;
+- la precedente tipologia **Contanti** è stata rinominata **Altro**, resta non imponibile ed è posizionata in fondo alla lista;
+- migrazione automatica dei dati precedenti: i vecchi movimenti `cash` diventano `other`, preservando il trattamento fiscale originario;
+- rimosso il flag “Escludi il contante dalla base imponibile”;
+- rimossi da **Ferie e Turni** i controlli duplicati di tipo licenza, numero licenza e data di riferimento; la licenza resta configurabile nelle Impostazioni e la data si seleziona dal calendario;
+- aggiornati Cruscotto, Incassi, filtri, Consuntivo, formule ed etichette.
+
+## Storico: aggiornamento 3.2.5
 
 - nella pagina di accesso è disponibile il pulsante **Entra come utente di test**, senza email o password;
 - al primo accesso viene creato un profilo locale con i dati della simulazione allegata da gennaio a novembre 2026;

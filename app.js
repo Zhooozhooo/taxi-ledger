@@ -3,7 +3,7 @@
 
   const STORAGE_KEY = 'taxiLedger.accounts.v2';
   const SESSION_KEY = 'taxiLedger.session.v2';
-  const APP_VERSION = '3.2.5';
+  const APP_VERSION = '4.0';
   const TEST_PROFILE = window.TAXI_TEST_PROFILE || null;
   const SHIFT_PDF_DB = 'taxiLedger.documents.v1';
   const shiftRules = window.TAXI_SHIFT_RULES;
@@ -18,10 +18,14 @@
   const monthNames = ['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
   const revenueShiftOptions = ['Mattina 1','Mattina 2','Intermedio','Pomeriggio 1','Pomeriggio 2','Seminotte','Notte','Mattina fissa','Pomeriggio fissa','Turno rosa','Turno spezzato','Mattina','Pomeriggio','Altro'];
   const revenueMethods = {
-    card:{label:'Carta',fee:0,cardLike:true}, cash:{label:'Contanti',fee:0,cardLike:false},
-    uber:{label:'Uber',fee:7,cardLike:true}, freenow:{label:'FreeNow',fee:10,cardLike:true}, ittaxi:{label:'ITTaxi',fee:0,cardLike:true}
+    card:{label:'Carta',fee:0,traced:true,taxable:true},
+    cash:{label:'Contanti',fee:0,traced:false,taxable:true},
+    uber:{label:'Uber',fee:7,traced:true,taxable:true},
+    freenow:{label:'FreeNow',fee:10,traced:true,taxable:true},
+    ittaxi:{label:'ITTaxi',fee:0,traced:true,taxable:true},
+    other:{label:'Altro',fee:0,traced:false,taxable:false}
   };
-  const revenueMethod = method => revenueMethods[method] || revenueMethods.cash;
+  const revenueMethod = method => revenueMethods[method] || revenueMethods.other;
   const expenseCategories = ['Carburante','Canone','Manutenzione','Gomme','Assicurazione','Lavaggio','Pedaggi','Commercialista','Revisione','F24 Inps','F24 Irpef','F24 Inail','Altro'];
   const expenseStatusMeta = {
     paid:{label:'Pagata'}, planned:{label:'Pianificata'}, cancelled:{label:'Annullata'}
@@ -59,6 +63,7 @@
   };
   let selectedSecondDriverYear = currentYear;
   let shiftCalendarMonth = currentMonth;
+  let shiftReferenceDate = today<shiftRules.SCHEDULE_START?shiftRules.SCHEDULE_START:today>shiftRules.SCHEDULE_END?shiftRules.SCHEDULE_END:today;
   let shiftPdfObjectUrl = '';
 
   function loadStore() {
@@ -88,17 +93,17 @@
     return {
       version: APP_VERSION,
       revenues: [], expenses: [], holidays: [], reminderLog:{},
-      settings: {name, business:'', currency:'EUR', license:'', licenseType:'ordinary', shiftMode:'official', secondDriver:false, secondDriverAmount:0, secondDriverCashAmount:0, secondDriverAssignments:{}, startYear:Number(currentYear), taxRateFirst:5, taxRateAfter:10, profitability:67, inpsRate:24, inpsFixed:0, cardOnly:true, expenseReminders:true}
+      settings: {name, business:'', currency:'EUR', license:'', licenseType:'ordinary', shiftMode:'official', secondDriver:false, secondDriverAmount:0, secondDriverCashAmount:0, secondDriverAssignments:{}, startYear:Number(currentYear), taxRateFirst:5, taxRateAfter:10, profitability:67, inpsRate:24, inpsFixed:0, expenseReminders:true}
     };
   }
   function migrateV30Data(data,name='') {
-    const methodMap={Carta:'card',Contanti:'cash',Uber:'uber',FreeNow:'freenow',ITTaxi:'ittaxi'};
+    const methodMap={Carta:'card',Contanti:'other',Altro:'other',Uber:'uber',FreeNow:'freenow',ITTaxi:'ittaxi'};
     const s=data.settings||{}, assignments={};
     Object.entries(s.secondDriverMonths||{}).forEach(([key,enabled])=>{if(!enabled||!/^\d{4}-\d{2}$/.test(key))return;const [year,month]=key.split('-');(assignments[year]||(assignments[year]=[])).push(month);});
     const fixed=String(s.fixedShift||'').toLowerCase();
     return {
       ...defaultData(name),
-      revenues:(data.income||data.incomes||data.revenues||[]).map(x=>({id:x.id||uuid(),date:x.date,amount:Number(x.amount)||0,method:methodMap[x.type]||x.method||'cash',shift:x.shift||'',note:x.notes??x.note??''})),
+      revenues:(data.income||data.incomes||data.revenues||[]).map(x=>({id:x.id||uuid(),date:x.date,amount:Number(x.amount)||0,method:methodMap[x.type]||x.method||'other',shift:x.shift||'',note:x.notes??x.note??''})),
       expenses:(data.expenses||data.costs||[]).map(x=>({id:x.id||uuid(),date:x.date,amount:Number(x.amount)||0,category:x.category||'Altro',status:expenseStatus(x.status),method:x.method||'card',note:x.notes??x.note??''})),
       holidays:(data.holidays||data.vacations||[]).map(x=>({id:x.id||uuid(),start:x.start,end:x.end,name:x.label||x.name||'Ferie',note:x.note||'',locked:x.kind==='forced',source:x.kind==='forced'?'QG/2926/2025':undefined})),
       settings:{...defaultData(name).settings,name,license:s.license||'',licenseType:'ordinary',shiftMode:s.bypassShifts?(fixed.includes('pomerig')?'afternoon':'morning'):'official',secondDriver:!!s.secondDriver,secondDriverAmount:Number(s.secondDriverTaxable||0),secondDriverCashAmount:Number(s.secondDriverCash||0),secondDriverAssignments:assignments,taxRateFirst:Number(s.taxRate??5),taxRateAfter:Number(s.taxRate??10),inpsRate:Number(s.inpsRate??24)}
@@ -120,13 +125,14 @@
     const incomingSettings=data?.settings||{};
     const assignments=incomingSettings.secondDriverAssignments && typeof incomingSettings.secondDriverAssignments==='object' && !Array.isArray(incomingSettings.secondDriverAssignments) ? incomingSettings.secondDriverAssignments : {};
     const rawRevenues=data?.revenues||data?.income||data?.incomes;
+    const legacyCash=Number.parseInt(String(data?.version||'0').split('.')[0],10)<4;
     return {
-      ...base, ...data,
-      revenues: Array.isArray(rawRevenues) ? rawRevenues.map(x=>normalizeRevenue(x.type?migrateV30Data({income:[x]},name).revenues[0]:x)) : [],
+      ...base, ...data, version:APP_VERSION,
+      revenues: Array.isArray(rawRevenues) ? rawRevenues.map(x=>{const revenue=normalizeRevenue(x.type?migrateV30Data({income:[x]},name).revenues[0]:x);return legacyCash&&revenue.method==='cash'?{...revenue,method:'other'}:revenue;}) : [],
       expenses: Array.isArray(data?.expenses) ? data.expenses.map(normalizeExpense) : [],
       holidays: Array.isArray(data?.holidays) ? data.holidays : [],
       reminderLog: data?.reminderLog && typeof data.reminderLog === 'object' && !Array.isArray(data.reminderLog) ? data.reminderLog : {},
-      settings: {...base.settings, ...incomingSettings, secondDriverAssignments:assignments, name: incomingSettings.name || name || base.settings.name}
+      settings: {...base.settings, ...incomingSettings, secondDriverAssignments:assignments, name: incomingSettings.name || name || base.settings.name, cardOnly:undefined}
     };
   }
   function save() {
@@ -296,11 +302,13 @@
     const plannedExpenses = allExpenses.filter(r => expenseStatus(r.status) === 'planned');
     const cancelledExpenses = allExpenses.filter(r => expenseStatus(r.status) === 'cancelled');
     const cash = revenues.filter(r => r.method === 'cash').reduce((s,r) => s + Number(r.amount), 0);
+    const other = revenues.filter(r => r.method === 'other').reduce((s,r) => s + Number(r.amount), 0);
     const card = revenues.filter(r => r.method === 'card').reduce((s,r) => s + Number(r.amount), 0);
     const uber = revenues.filter(r => r.method === 'uber').reduce((s,r) => s + Number(r.amount), 0);
     const freenow = revenues.filter(r => r.method === 'freenow').reduce((s,r) => s + Number(r.amount), 0);
     const ittaxi = revenues.filter(r => r.method === 'ittaxi').reduce((s,r) => s + Number(r.amount), 0);
     const cardLike = card + uber + freenow + ittaxi;
+    const taxableRevenue = cardLike + cash;
     const feeByMethod = revenues.reduce((fees,r) => {
       const method = revenueMethod(r.method), fee = Number(r.amount) * method.fee / 100;
       if (fee > 0) fees[r.method] = (fees[r.method] || 0) + fee;
@@ -310,10 +318,10 @@
     const expenseTotal = expenses.reduce((s,r) => s + Number(r.amount), 0);
     const plannedTotal = plannedExpenses.reduce((s,r) => s + Number(r.amount), 0);
     const cancelledTotal = cancelledExpenses.reduce((s,r) => s + Number(r.amount), 0);
-    const revenueTotal = cash + cardLike;
+    const revenueTotal = other + cash + cardLike;
     const netRevenue = revenueTotal-platformFees;
     const margin = netRevenue - expenseTotal;
-    return {revenues, allExpenses, expenses, plannedExpenses, cancelledExpenses, cash, card, uber, freenow, ittaxi, cardLike, feeByMethod, platformFees, revenueTotal, netRevenue, expenseTotal, plannedTotal, cancelledTotal, margin};
+    return {revenues, allExpenses, expenses, plannedExpenses, cancelledExpenses, cash, other, card, uber, freenow, ittaxi, cardLike, taxableRevenue, feeByMethod, platformFees, revenueTotal, netRevenue, expenseTotal, plannedTotal, cancelledTotal, margin};
   }
   function holidaySet(start, end) {
     const set = new Set();
@@ -397,7 +405,7 @@
     else proj.innerHTML = `<strong>Periodo futuro:</strong> totale non ancora disponibile; sono previsti ${p.totalDays} giorni lavorativi al netto delle ferie.`;
     $('#revenueTotalBadge').textContent = money(d.revenueTotal);
     $('#expenseTotalBadge').textContent = money(d.expenseTotal);
-    const revenueTypes=[['Carta',d.card,0],['Contanti',d.cash,0],['Uber',d.uber,7],['FreeNow',d.freenow,10],['ITTaxi',d.ittaxi,0]].filter(x=>x[1]>0);
+    const revenueTypes=[['Carta',d.card,0],['Contanti',d.cash,0],['Uber',d.uber,7],['FreeNow',d.freenow,10],['ITTaxi',d.ittaxi,0],['Altro',d.other,0]].filter(x=>x[1]>0);
     const revenueTypeRows=revenueTypes.map(([label,amount,fee],index)=>{const share=d.revenueTotal?amount/d.revenueTotal*100:0;return `<div class="type-row"><i class="type-dot type-color-${index%8}"></i><span>${label}${fee?` <small>fee ${fee}%</small>`:''}</span><div class="type-track"><i class="type-fill type-color-${index%8}" style="width:${share}%"></i></div><strong>${pct(share)}</strong><b>${money(amount)}</b></div>`;}).join('');
     const feeTypes=Object.entries(d.feeByMethod).filter(([,amount])=>amount>0).sort((a,b)=>b[1]-a[1]);
     const feeTypeRows=feeTypes.map(([method,amount],index)=>{const meta=revenueMethod(method),share=d.platformFees?amount/d.platformFees*100:0;return `<div class="type-row fee-type-row"><i class="type-dot fee-color-${index%4}"></i><span>${esc(meta.label)} <small>fee ${meta.fee}%</small></span><div class="type-track"><i class="type-fill fee-color-${index%4}" style="width:${share}%"></i></div><strong>${pct(share)}</strong><b>${money(amount)}</b></div>`;}).join('');
@@ -413,9 +421,9 @@
     navigate(kind);
   }));
 
-  function summaryCards(total, card, cash, noun='incassi') {
-    const cp = total ? card/total*100 : 0, hp = total ? cash/total*100 : 0;
-    return `<div class="mini-card"><span>Totale ${noun}</span><strong>${money(total)}</strong><small>${noun==='spese'?'sostenute nel periodo':'complessivi'}</small></div><div class="mini-card"><span>Carta</span><strong>${money(card)}</strong><small>${pct(cp)} del totale</small></div><div class="mini-card"><span>Contanti</span><strong>${money(cash)}</strong><small>${pct(hp)} del totale</small></div>`;
+  function summaryCards(total, traced, cash, other, noun='incassi') {
+    const tp = total ? traced/total*100 : 0, hp = total ? cash/total*100 : 0, op = total ? other/total*100 : 0;
+    return `<div class="mini-card"><span>Totale ${noun}</span><strong>${money(total)}</strong><small>${noun==='spese'?'sostenute nel periodo':'complessivi'}</small></div><div class="mini-card"><span>Tracciati</span><strong>${money(traced)}</strong><small>${pct(tp)} del totale</small></div><div class="mini-card"><span>Contanti</span><strong>${money(cash)}</strong><small>${pct(hp)} del totale · imponibili</small></div><div class="mini-card"><span>Altro</span><strong>${money(other)}</strong><small>${pct(op)} del totale · non imponibile</small></div>`;
   }
   function daysUntil(dateISO) {
     return Math.round((parseDate(dateISO)-parseDate(localISO()))/86400000);
@@ -461,7 +469,7 @@
     else if(Notification.permission==='denied') el.textContent='Notifiche bloccate dal browser. Riabilitale dalle impostazioni del sito o dell’iPhone.';
     else el.textContent='Autorizza le notifiche per ricevere il promemoria anche come avviso di sistema mentre l’app è attiva.';
   }
-  const ledgerColors={card:'#3478f6',cash:'#11b981',uber:'#8b5cf6',freenow:'#ef6c8f',ittaxi:'#f4a62a',Carburante:'#f4a62a',Manutenzione:'#f05252',Canone:'#8b5cf6','Canone 3570':'#8b5cf6',Gomme:'#293b5a',Assicurazione:'#3478f6',Lavaggio:'#3bbfd9',Pedaggi:'#d27b39',Commercialista:'#6d7990','F24 Inps':'#7c5ce7','F24 Irpef':'#d45a8a','F24 Inail':'#2c8d89',Altro:'#9aa5b4'};
+  const ledgerColors={card:'#3478f6',cash:'#11b981',uber:'#8b5cf6',freenow:'#ef6c8f',ittaxi:'#f4a62a',other:'#9aa5b4',Carburante:'#f4a62a',Manutenzione:'#f05252',Canone:'#8b5cf6','Canone 3570':'#8b5cf6',Gomme:'#293b5a',Assicurazione:'#3478f6',Lavaggio:'#3bbfd9',Pedaggi:'#d27b39',Commercialista:'#6d7990','F24 Inps':'#7c5ce7','F24 Irpef':'#d45a8a','F24 Inail':'#2c8d89',Altro:'#9aa5b4'};
   function ledgerContext(kind) {
     const period=ledgerPeriods[kind], value=ledgerValues[kind][period];
     return {kind,period,value,prefix:kind==='revenues'?'revenue':'expense'};
@@ -537,9 +545,9 @@
     populateLedgerFilters('revenues');
     const {period,value}=ledgerContext('revenues'), q=$('#revenueSearch').value.trim().toLowerCase();
     const allRows=applyLedgerFilters('revenues',ledgerRows('revenues')).sort((a,b)=>b.date.localeCompare(a.date)), rows=allRows.filter(r=>!q||`${r.shift} ${r.note} ${revenueMethod(r.method).label} ${r.amount}`.toLowerCase().includes(q));
-    const cash = rows.filter(r=>r.method==='cash').reduce((s,r)=>s+Number(r.amount),0), traced = rows.filter(r=>revenueMethod(r.method).cardLike).reduce((s,r)=>s+Number(r.amount),0);
+    const cash = rows.filter(r=>r.method==='cash').reduce((s,r)=>s+Number(r.amount),0), other = rows.filter(r=>r.method==='other').reduce((s,r)=>s+Number(r.amount),0), traced = rows.filter(r=>revenueMethod(r.method).traced).reduce((s,r)=>s+Number(r.amount),0);
     const fees=rows.reduce((s,r)=>s+Number(r.amount)*revenueMethod(r.method).fee/100,0);
-    $('#revenueSummary').innerHTML = summaryCards(traced+cash,traced,cash).replace('Carta</span>','Tracciati</span>')+(fees?`<div class="mini-card fee-card"><span>Fee piattaforme</span><strong>− ${money(fees)}</strong><small>Uber 7% · FreeNow 10%</small></div>`:'');
+    $('#revenueSummary').innerHTML = summaryCards(traced+cash+other,traced,cash,other)+(fees?`<div class="mini-card fee-card"><span>Fee piattaforme</span><strong>− ${money(fees)}</strong><small>Uber 7% · FreeNow 10%</small></div>`:'');
     $('#revenueTable').innerHTML = rows.map(r=>{const method=revenueMethod(r.method),fee=Number(r.amount)*method.fee/100;return `<tr><td><button class="edit-btn" data-edit="revenue" data-id="${r.id}" aria-label="Modifica incasso">✎</button></td><td>${dateLabel(r.date)}</td><td><strong>${esc(r.shift || 'Non indicato')}</strong></td><td>${esc(r.note || '—')}</td><td><span class="method ${r.method}">${method.label}</span>${fee?`<br><small class="fee-note">Fee − ${money(fee)}</small>`:''}</td><td class="num"><strong>${money(r.amount)}</strong>${fee?`<br><small class="fee-note">Netto ${money(Number(r.amount)-fee)}</small>`:''}</td></tr>`;}).join('');
     $('#revenueEmpty').classList.toggle('hidden', rows.length>0); $('#revenueEmpty').innerHTML=`<strong>Nessun incasso nel periodo selezionato</strong>Cambia ${period==='day'?'giorno':period==='month'?'mese':'anno'} o aggiungi il primo movimento.`;
     $('#revenueCalendarCard').classList.toggle('hidden',period!=='month'); $('#revenueAnnualCard').classList.toggle('hidden',period!=='year');
@@ -607,20 +615,16 @@
   $('#shiftCalendarGrid').addEventListener('click',e=>{
     const cell=e.target.closest('[data-calendar-date]'); if(!cell)return;
     const date=cell.dataset.calendarDate;
-    if(date>=shiftRules.SCHEDULE_START&&date<=shiftRules.SCHEDULE_END){$('#shiftDate').value=date;renderShifts();$('#shiftCurrent').scrollIntoView({behavior:'smooth',block:'center'});}
+    if(date>=shiftRules.SCHEDULE_START&&date<=shiftRules.SCHEDULE_END){shiftReferenceDate=date;renderShifts();$('#shiftCurrent').scrollIntoView({behavior:'smooth',block:'center'});}
   });
   function renderShifts() {
     const s=state.settings;
     $('.shift-table-card').classList.toggle('bypass',s.shiftMode!=='official');
     renderShiftCalendar();
-    $('#shiftLicenseInput').value=s.license||'';
-    $('#shiftLicenseType').value=s.licenseType||'ordinary';
-    const dateInput=$('#shiftDate');
-    if(!dateInput.value) dateInput.value=today<shiftRules.SCHEDULE_START?shiftRules.SCHEDULE_START:today>shiftRules.SCHEDULE_END?shiftRules.SCHEDULE_END:today;
-    const selected=dateInput.value;
+    const selected=shiftReferenceDate;
     const shift=shiftRules.getShift(selected,s.license,s.shiftMode);
     if(!s.license) {
-      $('#shiftCurrent').innerHTML='<div class="empty card"><strong>Inserisci il numero di licenza</strong>Salvalo qui o nelle Impostazioni per calcolare gruppo, turno e riposi obbligatori.</div>';
+      $('#shiftCurrent').innerHTML='<div class="empty card"><strong>Imposta il numero di licenza</strong>Inseriscilo nelle Impostazioni per calcolare gruppo, turno e riposi obbligatori.</div>';
       $('#shiftGroupBadge').textContent='Licenza non impostata'; $('#shiftSchedule').innerHTML=''; return;
     }
     if(!shift) {
@@ -643,13 +647,6 @@
     }
     $('#shiftSchedule').innerHTML=rows.join('');
   }
-  $('#shiftDate').addEventListener('change',renderShifts);
-  $('#saveShiftLicense').addEventListener('click',()=>{
-    const license=Number.parseInt($('#shiftLicenseInput').value,10);
-    if(!license||license<1) return toast('Inserisci un numero di licenza valido.');
-    state.settings.license=license; state.settings.licenseType=$('#shiftLicenseType').value;
-    syncMandatoryHolidays(); save(); renderAll(); toast('Licenza e riposi obbligatori aggiornati.');
-  });
   $('#shiftPdfUpload').addEventListener('change',async e=>{
     const file=e.target.files?.[0]; if(!file)return;
     try {
@@ -704,7 +701,7 @@
     const effectiveTaxRate=activityYear<=5?Number(s.taxRateFirst??s.taxRate??5):Number(s.taxRateAfter??10);
     const secondDriver=secondDriverForReport(f), secondDriverIncome=secondDriver.income;
     const totalIncome=d.netRevenue+secondDriverIncome;
-    const grossBase = (s.cardOnly ? d.cardLike : d.revenueTotal) + secondDriver.taxableIncome;
+    const grossBase = d.taxableRevenue + secondDriver.taxableIncome;
     const taxableBase = grossBase * Number(s.profitability)/100;
     const variableInps = taxableBase * Number(s.inpsRate)/100;
     const fixedInps = Number(s.inpsFixed||0) * f.months/12;
@@ -715,8 +712,8 @@
     const net = totalIncome-d.expenseTotal-reserve;
     $('#reportHero').innerHTML=`<div><p class="eyebrow">ACCANTONAMENTO STIMATO · ${esc(f.label).toUpperCase()}</p><h3>${money(reserve)}</h3><p>INPS e imposta sostitutiva calcolati sulla sola base imponibile. Disponibile stimato dopo fee, costi e accantonamento: <strong>${money(net)}</strong>.</p></div><aside><div><span>Incassi taxi lordi</span><strong>${money(d.revenueTotal)}</strong></div>${d.platformFees?`<div><span>Fee piattaforme</span><strong>− ${money(d.platformFees)}</strong></div>`:''}${s.secondDriver?`<div><span>Seconda guida imponibile</span><strong>+ ${money(secondDriver.taxableIncome)}</strong></div><div><span>Seconda guida contanti</span><strong>+ ${money(secondDriver.cashIncome)}</strong></div>`:''}<div><span>Spese pagate</span><strong>− ${money(d.expenseTotal)}</strong></div><div><span>Accantonamento</span><strong>− ${money(reserve)}</strong></div></aside>`;
     const assignmentText=!s.secondDriver?'Non attiva nelle impostazioni':secondDriver.count?`${secondDriver.count} ${secondDriver.count===1?'mese assegnato':'mesi assegnati'}`:f.type==='month'?'Mese non assegnato':'Nessun mese assegnato nell’anno';
-    $('#reportBreakdown').innerHTML=`<div class="report-card"><span>Ricavi tracciati</span><strong>${money(d.cardLike)}</strong><small>Carta, Uber, FreeNow e ITTaxi · inclusi nella base</small></div><div class="report-card"><span>Ricavi contanti</span><strong>${money(d.cash)}</strong><small>${s.cardOnly?'Esclusi':'Inclusi'} dalla base</small></div><div class="report-card"><span>Fee piattaforme</span><strong>− ${money(d.platformFees)}</strong><small>Uber 7% · FreeNow 10%</small></div><div class="report-card"><span>Seconda guida imponibile</span><strong>${money(secondDriver.taxableIncome)}</strong><small>${assignmentText}${secondDriver.count?' · incluso nella base':''}</small></div><div class="report-card"><span>Seconda guida contanti</span><strong>${money(secondDriver.cashIncome)}</strong><small>${assignmentText} · sempre escluso dalla base</small></div><div class="report-card"><span>Costo INPS</span><strong>${money(inps)}</strong><small>${pct(s.inpsRate)} sulla base + quota fissa</small></div><div class="report-card"><span>Imposta sostitutiva</span><strong>${money(tax)}</strong><small>${pct(effectiveTaxRate)} · anno ${activityYear} di attività</small></div>`;
-    $('#formulaSteps').innerHTML=`<div class="formula-step"><i>1</i><span>Ricavi imponibili (${s.cardOnly?'tracciati':'tutti'} + seconda guida imponibile)</span><strong>${money(grossBase)}</strong></div><div class="formula-step"><i>2</i><span>Base imponibile × coefficiente ${pct(s.profitability)}</span><strong>${money(taxableBase)}</strong></div><div class="formula-step"><i>3</i><span>INPS variabile ${pct(s.inpsRate)} + quota fissa ${money(fixedInps)}</span><strong>− ${money(inps)}</strong></div><div class="formula-step"><i>4</i><span>Base dopo deduzione INPS</span><strong>${money(afterInps)}</strong></div><div class="formula-step"><i>5</i><span>Imposta sostitutiva ${pct(effectiveTaxRate)} (anno ${activityYear})</span><strong>${money(tax)}</strong></div>`;
+    $('#reportBreakdown').innerHTML=`<div class="report-card"><span>Ricavi tracciati</span><strong>${money(d.cardLike)}</strong><small>Carta, Uber, FreeNow e ITTaxi · inclusi nella base</small></div><div class="report-card"><span>Ricavi contanti</span><strong>${money(d.cash)}</strong><small>Sempre inclusi nella base</small></div><div class="report-card"><span>Ricavi Altro</span><strong>${money(d.other)}</strong><small>Sempre esclusi dalla base</small></div><div class="report-card"><span>Fee piattaforme</span><strong>− ${money(d.platformFees)}</strong><small>Uber 7% · FreeNow 10%</small></div><div class="report-card"><span>Seconda guida imponibile</span><strong>${money(secondDriver.taxableIncome)}</strong><small>${assignmentText}${secondDriver.count?' · incluso nella base':''}</small></div><div class="report-card"><span>Seconda guida contanti</span><strong>${money(secondDriver.cashIncome)}</strong><small>${assignmentText} · sempre escluso dalla base</small></div><div class="report-card"><span>Costo INPS</span><strong>${money(inps)}</strong><small>${pct(s.inpsRate)} sulla base + quota fissa</small></div><div class="report-card"><span>Imposta sostitutiva</span><strong>${money(tax)}</strong><small>${pct(effectiveTaxRate)} · anno ${activityYear} di attività</small></div>`;
+    $('#formulaSteps').innerHTML=`<div class="formula-step"><i>1</i><span>Ricavi imponibili (tracciati + contanti + seconda guida imponibile)</span><strong>${money(grossBase)}</strong></div><div class="formula-step"><i>2</i><span>Base imponibile × coefficiente ${pct(s.profitability)}</span><strong>${money(taxableBase)}</strong></div><div class="formula-step"><i>3</i><span>INPS variabile ${pct(s.inpsRate)} + quota fissa ${money(fixedInps)}</span><strong>− ${money(inps)}</strong></div><div class="formula-step"><i>4</i><span>Base dopo deduzione INPS</span><strong>${money(afterInps)}</strong></div><div class="formula-step"><i>5</i><span>Imposta sostitutiva ${pct(effectiveTaxRate)} (anno ${activityYear})</span><strong>${money(tax)}</strong></div>`;
     renderReportDetail(f,d,secondDriver,reserve,net);
   }
   function renderReportDetail(filter,data,secondDriver,reserve,net) {
@@ -772,14 +769,15 @@
     $('#settingsName').value=s.name||''; $('#settingsBusiness').value=s.business||''; $('#settingsCurrency').value=s.currency||'EUR';
     $('#settingsLicense').value=s.license||''; $('#settingsLicenseType').value=s.licenseType||'ordinary'; $('#settingsShiftMode').value=s.shiftMode||'official';
     $('#settingsSecondDriver').checked=!!s.secondDriver; $('#settingsSecondDriverAmount').value=s.secondDriverAmount||0; $('#settingsSecondDriverCashAmount').value=s.secondDriverCashAmount||0;
-    $('#settingsStartYear').value=s.startYear||currentYear; $('#settingsTaxRateFirst').value=s.taxRateFirst??s.taxRate??5; $('#settingsTaxRateAfter').value=s.taxRateAfter??10; $('#settingsProfitability').value=s.profitability; $('#settingsInpsRate').value=s.inpsRate; $('#settingsInpsFixed').value=s.inpsFixed; $('#settingsCardOnly').checked=!!s.cardOnly;
+    $('#settingsStartYear').value=s.startYear||currentYear; $('#settingsTaxRateFirst').value=s.taxRateFirst??s.taxRate??5; $('#settingsTaxRateAfter').value=s.taxRateAfter??10; $('#settingsProfitability').value=s.profitability; $('#settingsInpsRate').value=s.inpsRate; $('#settingsInpsFixed').value=s.inpsFixed;
     $('#settingsExpenseReminders').checked=s.expenseReminders!==false; updateNotificationStatus();
     populateSecondDriverYears(); renderSecondDriverAssignments();
   }
   $('#saveSettings').addEventListener('click',()=>{
     const name=$('#settingsName').value.trim(); if(!name) return toast('Inserisci un nome visualizzato.');
     const license=Number.parseInt($('#settingsLicense').value,10)||'';
-    state.settings={...state.settings,name,business:$('#settingsBusiness').value.trim(),currency:$('#settingsCurrency').value,license,licenseType:$('#settingsLicenseType').value,shiftMode:$('#settingsShiftMode').value,secondDriver:$('#settingsSecondDriver').checked,secondDriverAmount:Number($('#settingsSecondDriverAmount').value)||0,secondDriverCashAmount:Number($('#settingsSecondDriverCashAmount').value)||0,startYear:Number($('#settingsStartYear').value),taxRateFirst:Number($('#settingsTaxRateFirst').value),taxRateAfter:Number($('#settingsTaxRateAfter').value),profitability:Number($('#settingsProfitability').value),inpsRate:Number($('#settingsInpsRate').value),inpsFixed:Number($('#settingsInpsFixed').value),cardOnly:$('#settingsCardOnly').checked,expenseReminders:$('#settingsExpenseReminders').checked};
+    state.settings={...state.settings,name,business:$('#settingsBusiness').value.trim(),currency:$('#settingsCurrency').value,license,licenseType:$('#settingsLicenseType').value,shiftMode:$('#settingsShiftMode').value,secondDriver:$('#settingsSecondDriver').checked,secondDriverAmount:Number($('#settingsSecondDriverAmount').value)||0,secondDriverCashAmount:Number($('#settingsSecondDriverCashAmount').value)||0,startYear:Number($('#settingsStartYear').value),taxRateFirst:Number($('#settingsTaxRateFirst').value),taxRateAfter:Number($('#settingsTaxRateAfter').value),profitability:Number($('#settingsProfitability').value),inpsRate:Number($('#settingsInpsRate').value),inpsFixed:Number($('#settingsInpsFixed').value),expenseReminders:$('#settingsExpenseReminders').checked};
+    delete state.settings.cardOnly;
     syncMandatoryHolidays();
     save(); syncIdentity(); renderAll(); checkExpenseReminders({announce:false}); toast('Impostazioni aggiornate.');
   });
@@ -806,7 +804,7 @@
   $('#loadDemo').addEventListener('click',()=>{
     if((state.revenues.length||state.expenses.length) && !confirm('Aggiungere i dati dimostrativi a quelli esistenti?')) return;
     const day=n=>{const d=new Date(); d.setDate(d.getDate()-n); return localISO(d)};
-    state.revenues.push({id:uuid(),date:day(0),amount:145,method:'card',shift:'Mattina 1',note:'Servizi in città'},{id:uuid(),date:day(0),amount:82,method:'cash',shift:'Pomeriggio 1',note:''},{id:uuid(),date:day(1),amount:196,method:'card',shift:'Mattina 2',note:'Servizi aeroporto'},{id:uuid(),date:day(2),amount:114,method:'cash',shift:'Intermedio',note:''});
+    state.revenues.push({id:uuid(),date:day(0),amount:145,method:'card',shift:'Mattina 1',note:'Servizi in città'},{id:uuid(),date:day(0),amount:82,method:'cash',shift:'Pomeriggio 1',note:''},{id:uuid(),date:day(1),amount:196,method:'card',shift:'Mattina 2',note:'Servizi aeroporto'},{id:uuid(),date:day(2),amount:114,method:'other',shift:'Intermedio',note:''});
     state.expenses.push({id:uuid(),date:day(1),amount:48,category:'Carburante',status:'paid',method:'card',note:'Rifornimento'},{id:uuid(),date:day(5),amount:220,category:'Manutenzione',status:'planned',method:'card',note:'Tagliando'});
     save(); populateReportYears(); renderAll(); toast('Dati dimostrativi caricati.');
   });
@@ -833,7 +831,7 @@
         hint.textContent=shift?(shift.turn?`Proposta da turnazione: T${shift.turn} ${shift.name}, gruppo ${pad(shift.group)}. Puoi scegliere un altro turno.`:`Proposta: ${shift.name}. Puoi scegliere un altro turno.`):'Nessun turno ufficiale disponibile: seleziona il turno dalla lista.';
       };
       dateField.addEventListener('change',()=>{const next=suggestedRevenueShift(dateField.value); if(!id&&(shiftField.value===''||shiftField.value===autoShift)) shiftField.value=next; autoShift=next; updateHint();});
-      const updateMethodHint=()=>{const meta=revenueMethod(methodField.value),amount=Number(amountField.value)||0,fee=amount*meta.fee/100;$('#revenueMethodHint').textContent=meta.fee?`Fee ${meta.fee}%: ${money(fee)} · netto previsto ${money(amount-fee)}.`:meta.cardLike?'Considerato come carta ai fini dell’imponibile.':'Contante escluso dall’imponibile se l’opzione fiscale è attiva.';};
+      const updateMethodHint=()=>{const meta=revenueMethod(methodField.value),amount=Number(amountField.value)||0,fee=amount*meta.fee/100;$('#revenueMethodHint').textContent=meta.fee?`Fee ${meta.fee}%: ${money(fee)} · netto previsto ${money(amount-fee)}.`:meta.taxable?'Sempre incluso nella base imponibile.':'Sempre escluso dalla base imponibile.';};
       methodField.addEventListener('change',updateMethodHint); amountField.addEventListener('input',updateMethodHint);
       updateHint();
       updateMethodHint();

@@ -96,3 +96,7 @@ main{background:linear-gradient(180deg,#f6f8fb 0,#f3f5f8 100%);min-height:calc(1
 .kpi-card.expense-kpi .kpi-icon{background:#fde2e9;color:#b84b68}
 @media(max-width:1050px){#dashboardKpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:420px){#dashboardKpis{grid-template-columns:1fr}}
+
+
+/* Versione 4.0 - Contanti imponibili e voce Altro non imponibile */
+.method.other{background:#eef1f5;color:#596579}
