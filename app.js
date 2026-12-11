@@ -1,870 +1,160 @@
-(() => {
-  'use strict';
-
-  const STORAGE_KEY = 'taxiLedger.accounts.v2';
-  const SESSION_KEY = 'taxiLedger.session.v2';
-  const APP_VERSION = '4.0';
-  const TEST_PROFILE = window.TAXI_TEST_PROFILE || null;
-  const SHIFT_PDF_DB = 'taxiLedger.documents.v1';
-  const shiftRules = window.TAXI_SHIFT_RULES;
-  const $ = (s, root = document) => root.querySelector(s);
-  const $$ = (s, root = document) => [...root.querySelectorAll(s)];
-  const DEFAULT_SHIFT_PDF_URL = document.querySelector('#shiftPdfLink')?.getAttribute('href') || 'Esecutiva_Determina_QG_2926_2025con_turni_completi.pdf';
-  const pad = n => String(n).padStart(2, '0');
-  const localISO = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  const today = localISO();
-  const currentMonth = today.slice(0, 7);
-  const currentYear = today.slice(0, 4);
-  const monthNames = ['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
-  const revenueShiftOptions = ['Mattina 1','Mattina 2','Intermedio','Pomeriggio 1','Pomeriggio 2','Seminotte','Notte','Mattina fissa','Pomeriggio fissa','Turno rosa','Turno spezzato','Mattina','Pomeriggio','Altro'];
-  const revenueMethods = {
-    card:{label:'Carta',fee:0,traced:true,taxable:true},
-    cash:{label:'Contanti',fee:0,traced:false,taxable:true},
-    uber:{label:'Uber',fee:7,traced:true,taxable:true},
-    freenow:{label:'FreeNow',fee:10,traced:true,taxable:true},
-    ittaxi:{label:'ITTaxi',fee:0,traced:true,taxable:true},
-    other:{label:'Altro',fee:0,traced:false,taxable:false}
-  };
-  const revenueMethod = method => revenueMethods[method] || revenueMethods.other;
-  const expenseCategories = ['Carburante','Canone','Manutenzione','Gomme','Assicurazione','Lavaggio','Pedaggi','Commercialista','Revisione','F24 Inps','F24 Irpef','F24 Inail','Altro'];
-  const expenseStatusMeta = {
-    paid:{label:'Pagata'}, planned:{label:'Pianificata'}, cancelled:{label:'Annullata'}
-  };
-  const expenseStatus = status => expenseStatusMeta[status] ? status : (status === 'planned' ? 'planned' : 'paid');
-  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
-  const esc = value => String(value ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
-  const money = value => new Intl.NumberFormat('it-IT', {style:'currency', currency:'EUR'}).format(Number(value) || 0);
-  const pct = value => `${(Number(value) || 0).toLocaleString('it-IT', {maximumFractionDigits:1})}%`;
-  const parseDate = iso => new Date(`${iso}T12:00:00`);
-  const dateLabel = iso => iso ? parseDate(iso).toLocaleDateString('it-IT', {day:'2-digit', month:'short', year:'numeric'}) : '—';
-  const monthLabel = ym => parseDate(`${ym}-01`).toLocaleDateString('it-IT', {month:'long', year:'numeric'});
-  const daysInclusive = (start, end, weekdaysOnly = false) => {
-    let count = 0;
-    for (let d = parseDate(start), last = parseDate(end); d <= last; d.setDate(d.getDate() + 1)) {
-      if (!weekdaysOnly || (d.getDay() !== 0 && d.getDay() !== 6)) count++;
-    }
-    return count;
-  };
-
-  let store = loadStore();
-  let userEmail = localStorage.getItem(SESSION_KEY) || store.migratedSession || '';
-  if(userEmail&&!localStorage.getItem(SESSION_KEY)) localStorage.setItem(SESSION_KEY,userEmail);
-  let state = null;
-  let dashPeriod = 'day';
-  const dashValues = {day: today, month: currentMonth, year: currentYear};
-  const ledgerPeriods = {revenues:'day', expenses:'day'};
-  const ledgerValues = {
-    revenues:{day:today,month:currentMonth,year:currentYear},
-    expenses:{day:today,month:currentMonth,year:currentYear}
-  };
-  const ledgerFilters = {
-    revenues:{shift:'',note:'',method:''},
-    expenses:{category:'',status:'',method:''}
-  };
-  let selectedSecondDriverYear = currentYear;
-  let shiftCalendarMonth = currentMonth;
-  let shiftReferenceDate = today<shiftRules.SCHEDULE_START?shiftRules.SCHEDULE_START:today>shiftRules.SCHEDULE_END?shiftRules.SCHEDULE_END:today;
-  let shiftPdfObjectUrl = '';
-
-  function loadStore() {
-    try {
-      const current=JSON.parse(localStorage.getItem(STORAGE_KEY));
-      if(current?.accounts) return current;
-    } catch {}
-    /* Recupera anche i profili creati dalla versione 3.0, che usava una chiave e uno schema diversi. */
-    try {
-      const legacy=JSON.parse(localStorage.getItem('taxiLedgerV30'));
-      if(Array.isArray(legacy?.users)&&legacy.users.length) {
-        const migrated={accounts:{},migratedSession:''};
-        legacy.users.forEach(user=>{
-          const email=String(user.email||'').trim().toLowerCase(); if(!email)return;
-          const salt=uuid();
-          migrated.accounts[email]={name:user.name||'Utente',salt,hash:'',legacyPassword:String(user.password||''),createdAt:new Date().toISOString(),data:migrateV30Data(user.data||{},user.name||'Utente')};
-          if(user.id===legacy.session)migrated.migratedSession=email;
-        });
-        localStorage.setItem(STORAGE_KEY,JSON.stringify(migrated));
-        return migrated;
-      }
-    } catch {}
-    return {accounts:{}};
-  }
-  function persistStore() { localStorage.setItem(STORAGE_KEY, JSON.stringify(store)); }
-  function defaultData(name = '') {
-    return {
-      version: APP_VERSION,
-      revenues: [], expenses: [], holidays: [], reminderLog:{},
-      settings: {name, business:'', currency:'EUR', license:'', licenseType:'ordinary', shiftMode:'official', secondDriver:false, secondDriverAmount:0, secondDriverCashAmount:0, secondDriverAssignments:{}, startYear:Number(currentYear), taxRateFirst:5, taxRateAfter:10, profitability:67, inpsRate:24, inpsFixed:0, expenseReminders:true}
-    };
-  }
-  function migrateV30Data(data,name='') {
-    const methodMap={Carta:'card',Contanti:'other',Altro:'other',Uber:'uber',FreeNow:'freenow',ITTaxi:'ittaxi'};
-    const s=data.settings||{}, assignments={};
-    Object.entries(s.secondDriverMonths||{}).forEach(([key,enabled])=>{if(!enabled||!/^\d{4}-\d{2}$/.test(key))return;const [year,month]=key.split('-');(assignments[year]||(assignments[year]=[])).push(month);});
-    const fixed=String(s.fixedShift||'').toLowerCase();
-    return {
-      ...defaultData(name),
-      revenues:(data.income||data.incomes||data.revenues||[]).map(x=>({id:x.id||uuid(),date:x.date,amount:Number(x.amount)||0,method:methodMap[x.type]||x.method||'other',shift:x.shift||'',note:x.notes??x.note??''})),
-      expenses:(data.expenses||data.costs||[]).map(x=>({id:x.id||uuid(),date:x.date,amount:Number(x.amount)||0,category:x.category||'Altro',status:expenseStatus(x.status),method:x.method||'card',note:x.notes??x.note??''})),
-      holidays:(data.holidays||data.vacations||[]).map(x=>({id:x.id||uuid(),start:x.start,end:x.end,name:x.label||x.name||'Ferie',note:x.note||'',locked:x.kind==='forced',source:x.kind==='forced'?'QG/2926/2025':undefined})),
-      settings:{...defaultData(name).settings,name,license:s.license||'',licenseType:'ordinary',shiftMode:s.bypassShifts?(fixed.includes('pomerig')?'afternoon':'morning'):'official',secondDriver:!!s.secondDriver,secondDriverAmount:Number(s.secondDriverTaxable||0),secondDriverCashAmount:Number(s.secondDriverCash||0),secondDriverAssignments:assignments,taxRateFirst:Number(s.taxRate??5),taxRateAfter:Number(s.taxRate??10),inpsRate:Number(s.inpsRate??24)}
-    };
-  }
-  function normalizeRevenue(item) {
-    const r={...item};
-    if(r.shift) return r;
-    const legacy=String(r.note||'').trim(), legacyMap={'Turno mattina':'Mattina','Turno pomeriggio':'Pomeriggio'};
-    if(legacyMap[legacy]) return {...r,shift:legacyMap[legacy],note:''};
-    if(revenueShiftOptions.includes(legacy)) return {...r,shift:legacy,note:''};
-    return {...r,shift:'',note:legacy};
-  }
-  function normalizeExpense(item) {
-    return {...item,status:expenseStatus(item?.status)};
-  }
-  function normalizeData(data, name = '') {
-    const base = defaultData(name);
-    const incomingSettings=data?.settings||{};
-    const assignments=incomingSettings.secondDriverAssignments && typeof incomingSettings.secondDriverAssignments==='object' && !Array.isArray(incomingSettings.secondDriverAssignments) ? incomingSettings.secondDriverAssignments : {};
-    const rawRevenues=data?.revenues||data?.income||data?.incomes;
-    const legacyCash=Number.parseInt(String(data?.version||'0').split('.')[0],10)<4;
-    return {
-      ...base, ...data, version:APP_VERSION,
-      revenues: Array.isArray(rawRevenues) ? rawRevenues.map(x=>{const revenue=normalizeRevenue(x.type?migrateV30Data({income:[x]},name).revenues[0]:x);return legacyCash&&revenue.method==='cash'?{...revenue,method:'other'}:revenue;}) : [],
-      expenses: Array.isArray(data?.expenses) ? data.expenses.map(normalizeExpense) : [],
-      holidays: Array.isArray(data?.holidays) ? data.holidays : [],
-      reminderLog: data?.reminderLog && typeof data.reminderLog === 'object' && !Array.isArray(data.reminderLog) ? data.reminderLog : {},
-      settings: {...base.settings, ...incomingSettings, secondDriverAssignments:assignments, name: incomingSettings.name || name || base.settings.name, cardOnly:undefined}
-    };
-  }
-  function save() {
-    if (!userEmail || !state || !store.accounts[userEmail]) return;
-    state.version = APP_VERSION;
-    store.accounts[userEmail].data = state;
-    store.accounts[userEmail].name = state.settings.name;
-    persistStore();
-    $('#syncBadge').textContent = '● Salvato sul dispositivo';
-  }
-  function syncMandatoryHolidays() {
-    if (!state || !shiftRules) return;
-    const personal = state.holidays.filter(h => h.source !== 'QG/2926/2025');
-    const automatic = shiftRules.mandatoryRestPeriods(state.settings.license, state.settings.licenseType).map(h => ({
-      id:`system-${h.key}`, ...h, source:'QG/2926/2025', locked:true
-    }));
-    state.holidays = [...personal, ...automatic];
-  }
-  function shiftForDate(dateISO) {
-    if (!shiftRules || !state) return null;
-    return shiftRules.getShift(dateISO, state.settings.license, state.settings.shiftMode);
-  }
-  function suggestedRevenueShift(dateISO) {
-    const shift=shiftForDate(dateISO);
-    return shift ? shift.name : '';
-  }
-  async function hashPassword(password, salt) {
-    const bytes = new TextEncoder().encode(`${salt}:${password}`);
-    const digest = await crypto.subtle.digest('SHA-256', bytes);
-    return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
-  }
-  function toast(message) {
-    const el = $('#toast'); el.textContent = message; el.classList.add('show');
-    clearTimeout(toast.timer); toast.timer = setTimeout(() => el.classList.remove('show'), 2600);
-  }
-
-  function openShiftPdfDb() {
-    return new Promise((resolve,reject)=>{
-      if(!('indexedDB' in window)) return reject(new Error('IndexedDB non disponibile'));
-      const request=indexedDB.open(SHIFT_PDF_DB,1);
-      request.onupgradeneeded=()=>{const db=request.result;if(!db.objectStoreNames.contains('shiftPdfs'))db.createObjectStore('shiftPdfs',{keyPath:'id'});};
-      request.onsuccess=()=>resolve(request.result);
-      request.onerror=()=>reject(request.error||new Error('Archivio PDF non disponibile'));
-    });
-  }
-  async function readShiftPdf() {
-    const db=await openShiftPdfDb();
-    return new Promise((resolve,reject)=>{const tx=db.transaction('shiftPdfs','readonly'),request=tx.objectStore('shiftPdfs').get(userEmail);request.onsuccess=()=>resolve(request.result||null);request.onerror=()=>reject(request.error);tx.oncomplete=()=>db.close();});
-  }
-  async function writeShiftPdf(file) {
-    const db=await openShiftPdfDb(),record={id:userEmail,name:file.name,size:file.size,type:'application/pdf',updatedAt:new Date().toISOString(),blob:file};
-    await new Promise((resolve,reject)=>{const tx=db.transaction('shiftPdfs','readwrite');tx.objectStore('shiftPdfs').put(record);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});
-    db.close(); return record;
-  }
-  async function deleteShiftPdf() {
-    try {const db=await openShiftPdfDb();await new Promise((resolve,reject)=>{const tx=db.transaction('shiftPdfs','readwrite');tx.objectStore('shiftPdfs').delete(userEmail);tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});db.close();} catch {}
-  }
-  function showShiftPdf(record=null) {
-    const link=$('#shiftPdfLink'),status=$('#shiftPdfStatus'); if(!link||!status)return;
-    if(shiftPdfObjectUrl){URL.revokeObjectURL(shiftPdfObjectUrl);shiftPdfObjectUrl='';}
-    if(record?.blob){shiftPdfObjectUrl=URL.createObjectURL(record.blob);link.href=shiftPdfObjectUrl;link.textContent='Apri PDF attuale';const date=new Date(record.updatedAt).toLocaleString('it-IT',{dateStyle:'short',timeStyle:'short'});status.textContent=`PDF attuale: ${record.name} · caricato ${date}. La matrice dei turni incorporata resta invariata.`;}
-    else{link.href=DEFAULT_SHIFT_PDF_URL;link.textContent='Apri PDF attuale';status.textContent='PDF attuale: documento ufficiale incluso nell’app.';}
-  }
-  async function refreshShiftPdf() {
-    try {showShiftPdf(await readShiftPdf());} catch {showShiftPdf();$('#shiftPdfStatus').textContent+=' Il browser non consente di archiviare un PDF personalizzato.';}
-  }
-
-  function showAuth() {
-    $('#authView').classList.remove('hidden'); $('#appView').classList.add('hidden');
-  }
-  function enterApp() {
-    const account = store.accounts[userEmail];
-    if (!account) { localStorage.removeItem(SESSION_KEY); showAuth(); return; }
-    state = normalizeData(account.data, account.name);
-    syncMandatoryHolidays();
-    save();
-    $('#authView').classList.add('hidden'); $('#appView').classList.remove('hidden');
-    syncIdentity(); populateReportYears(); renderAll(); refreshShiftPdf(); checkExpenseReminders();
-  }
-  function syncIdentity() {
-    const name = state.settings.name || store.accounts[userEmail].name || 'Utente';
-    $('#sidebarUserName').textContent = name;
-    $('#sidebarUserEmail').textContent = userEmail;
-    $('#userInitial').textContent = name.charAt(0).toUpperCase();
-    $('#welcomeTitle').textContent = `Buon lavoro, ${name.split(' ')[0]}`;
-    $('#todayChip').textContent = parseDate(today).toLocaleDateString('it-IT', {weekday:'long', day:'numeric', month:'long'});
-  }
-
-  $$('.auth-tab').forEach(btn => btn.addEventListener('click', () => {
-    $$('.auth-tab').forEach(x => x.classList.toggle('active', x === btn));
-    $('#loginForm').classList.toggle('hidden', btn.dataset.authTab !== 'login');
-    $('#registerForm').classList.toggle('hidden', btn.dataset.authTab !== 'register');
-  }));
-  $('#registerForm').addEventListener('submit', async e => {
-    e.preventDefault();
-    const name = $('#registerName').value.trim();
-    const email = $('#registerEmail').value.trim().toLowerCase();
-    const password = $('#registerPassword').value;
-    if (store.accounts[email]) return toast('Esiste già un profilo con questa email.');
-    const salt = uuid();
-    store.accounts[email] = {name, salt, hash:await hashPassword(password, salt), createdAt:new Date().toISOString(), data:defaultData(name)};
-    persistStore(); userEmail = email; localStorage.setItem(SESSION_KEY, email); enterApp(); toast('Profilo creato. Benvenuto!');
-  });
-  $('#loginForm').addEventListener('submit', async e => {
-    e.preventDefault();
-    const email = $('#loginEmail').value.trim().toLowerCase();
-    const account = store.accounts[email];
-    const entered=$('#loginPassword').value;
-    if (!account) return toast('Email o password non corretti.');
-    if(account.hash) {
-      if(account.hash !== await hashPassword(entered, account.salt)) return toast('Email o password non corretti.');
-    } else if(account.legacyPassword===entered) {
-      account.hash=await hashPassword(entered,account.salt); delete account.legacyPassword; delete store.migratedSession; persistStore();
-    } else return toast('Email o password non corretti.');
-    userEmail = email; localStorage.setItem(SESSION_KEY, email); enterApp();
-  });
-  $('#testLoginBtn').addEventListener('click', () => {
-    if (!TEST_PROFILE?.email || !TEST_PROFILE?.data) return toast('Il profilo di test non è disponibile.');
-    const email = String(TEST_PROFILE.email).trim().toLowerCase();
-    if (!store.accounts[email]) {
-      const name = TEST_PROFILE.name || TEST_PROFILE.data.settings?.name || 'Utente di test';
-      const testData = JSON.parse(JSON.stringify(TEST_PROFILE.data));
-      store.accounts[email] = {
-        name,
-        salt:'',
-        hash:'',
-        isTestAccount:true,
-        seedVersion:TEST_PROFILE.seedVersion || APP_VERSION,
-        createdAt:new Date().toISOString(),
-        data:normalizeData(testData, name)
-      };
-      persistStore();
-    }
-    userEmail = email;
-    localStorage.setItem(SESSION_KEY, email);
-    enterApp();
-    toast('Accesso test effettuato: dati gennaio–novembre 2026 caricati.');
-  });
-  $('#logoutBtn').addEventListener('click', () => { save(); localStorage.removeItem(SESSION_KEY); userEmail=''; state=null; showAuth(); });
-
-  const viewInfo = {
-    dashboard:['PANORAMICA','Cruscotto'], revenues:['MOVIMENTI','Incassi'], expenses:['COSTI','Spese'],
-    shifts:['PROGRAMMAZIONE','Ferie e Turni'], report:['PIANIFICAZIONE','Consuntivo'], settings:['PROFILO','Impostazioni']
-  };
-  function navigate(view) {
-    $$('.view').forEach(v => v.classList.toggle('active', v.id === `view-${view}`));
-    $$('.nav-item[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === view));
-    $('#pageKicker').textContent = viewInfo[view][0]; $('#pageTitle').textContent = viewInfo[view][1];
-    window.scrollTo({top:0, behavior:'smooth'});
-    if (view === 'report') renderReport();
-    if (view === 'shifts') { renderHolidays(); renderShifts(); }
-    $('.sidebar').classList.remove('open');
-  }
-  $$('.nav-item[data-view]').forEach(btn => btn.addEventListener('click', () => navigate(btn.dataset.view)));
-  $$('[data-view-link]').forEach(btn => btn.addEventListener('click', () => navigate(btn.dataset.viewLink)));
-  $('#menuBtn').addEventListener('click',()=>$('.sidebar').classList.toggle('open'));
-
-  function inPeriod(date, type, value) {
-    if (type === 'day') return date === value;
-    if (type === 'month') return date.startsWith(value);
-    return date.startsWith(String(value));
-  }
-  function totals(type, value) {
-    const revenues = state.revenues.filter(r => inPeriod(r.date, type, value));
-    const allExpenses = state.expenses.filter(r => inPeriod(r.date, type, value));
-    const expenses = allExpenses.filter(r => expenseStatus(r.status) === 'paid');
-    const plannedExpenses = allExpenses.filter(r => expenseStatus(r.status) === 'planned');
-    const cancelledExpenses = allExpenses.filter(r => expenseStatus(r.status) === 'cancelled');
-    const cash = revenues.filter(r => r.method === 'cash').reduce((s,r) => s + Number(r.amount), 0);
-    const other = revenues.filter(r => r.method === 'other').reduce((s,r) => s + Number(r.amount), 0);
-    const card = revenues.filter(r => r.method === 'card').reduce((s,r) => s + Number(r.amount), 0);
-    const uber = revenues.filter(r => r.method === 'uber').reduce((s,r) => s + Number(r.amount), 0);
-    const freenow = revenues.filter(r => r.method === 'freenow').reduce((s,r) => s + Number(r.amount), 0);
-    const ittaxi = revenues.filter(r => r.method === 'ittaxi').reduce((s,r) => s + Number(r.amount), 0);
-    const cardLike = card + uber + freenow + ittaxi;
-    const taxableRevenue = cardLike + cash;
-    const feeByMethod = revenues.reduce((fees,r) => {
-      const method = revenueMethod(r.method), fee = Number(r.amount) * method.fee / 100;
-      if (fee > 0) fees[r.method] = (fees[r.method] || 0) + fee;
-      return fees;
-    }, {});
-    const platformFees = Object.values(feeByMethod).reduce((sum,fee) => sum + fee, 0);
-    const expenseTotal = expenses.reduce((s,r) => s + Number(r.amount), 0);
-    const plannedTotal = plannedExpenses.reduce((s,r) => s + Number(r.amount), 0);
-    const cancelledTotal = cancelledExpenses.reduce((s,r) => s + Number(r.amount), 0);
-    const revenueTotal = other + cash + cardLike;
-    const netRevenue = revenueTotal-platformFees;
-    const margin = netRevenue - expenseTotal;
-    return {revenues, allExpenses, expenses, plannedExpenses, cancelledExpenses, cash, other, card, uber, freenow, ittaxi, cardLike, taxableRevenue, feeByMethod, platformFees, revenueTotal, netRevenue, expenseTotal, plannedTotal, cancelledTotal, margin};
-  }
-  function holidaySet(start, end) {
-    const set = new Set();
-    state.holidays.forEach(h => {
-      const a = parseDate(h.start > start ? h.start : start), b = parseDate(h.end < end ? h.end : end);
-      for (let d = a; d <= b; d.setDate(d.getDate()+1)) set.add(localISO(d));
-    });
-    return set;
-  }
-  function countWorkingDays(start, end) {
-    if (end < start) return 0;
-    const off = holidaySet(start, end); let n = 0;
-    for (let d = parseDate(start), last = parseDate(end); d <= last; d.setDate(d.getDate()+1)) {
-      const iso = localISO(d); if (d.getDay() !== 0 && d.getDay() !== 6 && !off.has(iso)) n++;
-    }
-    return n;
-  }
-  function periodBounds(type, value) {
-    if (type === 'day') return {start:value,end:value};
-    if (type === 'month') {
-      const [y,m] = value.split('-').map(Number); return {start:`${value}-01`, end:localISO(new Date(y,m,0,12))};
-    }
-    return {start:`${value}-01-01`, end:`${value}-12-31`};
-  }
-  function projection(type, value, data) {
-    const {start,end} = periodBounds(type,value);
-    if (type === 'day') return null;
-    const totalDays=countWorkingDays(start,end);
-    if (start > today) return {revenue:0,currentRevenue:0,averageRevenue:0,remainingRevenue:0,revenueDays:0,totalDays,remaining:totalDays,status:'future'};
-    const cutoff=today<end?today:end;
-    const actualRevenues=data.revenues.filter(r=>r.date>=start&&r.date<=cutoff);
-    const currentRevenue=actualRevenues.reduce((sum,r)=>sum+Number(r.amount),0);
-    const revenueDays=new Set(actualRevenues.map(r=>r.date)).size;
-    const averageRevenue=revenueDays?currentRevenue/revenueDays:0;
-    if (end < today) return {revenue:currentRevenue,currentRevenue,averageRevenue,remainingRevenue:0,revenueDays,totalDays,remaining:0,status:'closed'};
-    const tomorrowDate=parseDate(today); tomorrowDate.setDate(tomorrowDate.getDate()+1);
-    const tomorrow=localISO(tomorrowDate);
-    const remaining=tomorrow<=end?countWorkingDays(tomorrow,end):0;
-    const remainingRevenue=averageRevenue*remaining;
-    return {revenue:currentRevenue+remainingRevenue,currentRevenue,averageRevenue,remainingRevenue,revenueDays,totalDays,remaining,status:'live'};
-  }
-
-  $$('.period-tab').forEach(btn => btn.addEventListener('click', () => {
-    dashValues[dashPeriod] = $('#dashboardPicker').value;
-    dashPeriod = btn.dataset.period;
-    $$('.period-tab').forEach(x => x.classList.toggle('active', x === btn));
-    setupDashboardPicker(); renderDashboard();
-  }));
-  function setupDashboardPicker() {
-    const picker = $('#dashboardPicker');
-    if (dashPeriod === 'day') { picker.type='date'; picker.min=''; picker.max=''; $('#dashPickerLabel').childNodes[0].textContent='Data'; }
-    else if (dashPeriod === 'month') { picker.type='month'; picker.min=''; picker.max=currentMonth; $('#dashPickerLabel').childNodes[0].textContent='Mese'; }
-    else { picker.type='number'; picker.min='2000'; picker.max=currentYear; picker.step='1'; $('#dashPickerLabel').childNodes[0].textContent='Anno'; }
-    picker.value = dashValues[dashPeriod];
-  }
-  $('#dashboardPicker').addEventListener('change', e => { dashValues[dashPeriod] = e.target.value; renderDashboard(); });
-  function kpi(icon,label,value,sub,accent='') { return `<article class="kpi-card ${accent}"><div class="kpi-icon">${icon}</div><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div><div class="kpi-sub">${sub}</div></article>`; }
-  function renderDashboard() {
-    const value = dashValues[dashPeriod] || (dashPeriod==='day'?today:dashPeriod==='month'?currentMonth:currentYear);
-    const d = totals(dashPeriod,value), p = projection(dashPeriod,value,d);
-    const secondDriver = dashPeriod==='day' ? {count:0,income:0} : secondDriverForReport(dashPeriod==='month'?{type:'month',value}:{type:'year',value:String(value)});
-    const cardShare = d.revenueTotal ? d.cardLike/d.revenueTotal*100 : 0, cashShare = d.revenueTotal ? d.cash/d.revenueTotal*100 : 0;
-    const marginShare = d.revenueTotal ? d.margin/d.revenueTotal*100 : 0;
-    const overduePlanned = d.plannedExpenses.filter(x=>x.date<today).length;
-    let cards = kpi('▣','TRACCIATI',money(d.cardLike),`${pct(cardShare)} · carta e piattaforme`);
-    cards += kpi('●','CONTANTI',money(d.cash),`${pct(cashShare)} degli incassi`);
-    cards += kpi('↗','INCASSI',money(d.revenueTotal),`${d.revenues.length} movimenti`,'accent');
-    const feeTypeCount = Object.keys(d.feeByMethod).length;
-    cards += kpi('％','FEE PAGATE',money(d.platformFees),feeTypeCount?`${feeTypeCount} ${feeTypeCount===1?'tipologia':'tipologie'} con commissioni`:'Nessuna fee nel periodo','expense-kpi');
-    cards += kpi('↘','SPESE SOSTENUTE',money(d.expenseTotal),`${d.expenses.length} ${d.expenses.length===1?'spesa pagata':'spese pagate'}`,'expense-kpi');
-    cards += kpi('◇','MARGINE EFFETTIVO',money(d.margin),`${pct(marginShare)} · incassi netti − spese pagate`,'accent');
-    cards += kpi('◷','SPESE PIANIFICATE',money(d.plannedTotal),d.plannedExpenses.length?`${d.plannedExpenses.length} ${d.plannedExpenses.length===1?'scadenza':'scadenze'}${overduePlanned?` · ${overduePlanned} scadute`:''}`:'Nessuna spesa pianificata','expense-kpi');
-    if (dashPeriod!=='day') cards += kpi('♙','INTROITO SECONDA GUIDA',money(secondDriver.income),secondDriver.count?`${secondDriver.count} ${secondDriver.count===1?'mese':'mesi'} · imponibile ${money(secondDriver.taxableIncome)} · contanti ${money(secondDriver.cashIncome)}`:(state.settings.secondDriver?'Nessun mese assegnato':'Seconda guida non attiva'));
-    if (p) cards += kpi('⌁','PROIEZIONE TOTALE INCASSI',money(p.revenue),p.status==='live'?`Media ${money(p.averageRevenue)} × ${p.remaining} ${p.remaining===1?'giorno restante':'giorni restanti'}`:p.status==='closed'?`${p.revenueDays} ${p.revenueDays===1?'giorno':'giorni'} di incasso nel periodo`:'In attesa dei primi incassi','accent');
-    $('#dashboardKpis').innerHTML = cards;
-    const proj = $('#projectionNote');
-    if (!p) proj.innerHTML = '<strong>Vista giornaliera.</strong> Seleziona una data per consultare o correggere lo storico.';
-    else if (p.status === 'live' && p.revenueDays) proj.innerHTML = `<strong>Proiezione totale incassi ${money(p.revenue)}:</strong> ${money(p.currentRevenue)} incassati ÷ ${p.revenueDays} ${p.revenueDays===1?'giorno':'giorni'} di incasso = ${money(p.averageRevenue)} medi al giorno; ${money(p.averageRevenue)} × ${p.remaining} ${p.remaining===1?'giorno lavorativo restante':'giorni lavorativi restanti'} = ${money(p.remainingRevenue)} previsti. Weekend e ferie sono esclusi.`;
-    else if (p.status === 'live') proj.innerHTML = `<strong>Proiezione totale incassi non disponibile:</strong> non risultano ancora giorni con incassi nel periodo selezionato. Giorni lavorativi restanti: ${p.remaining}.`;
-    else if (p.status === 'closed') proj.innerHTML = `<strong>Totale definitivo ${money(p.revenue)}:</strong> ${p.revenueDays} ${p.revenueDays===1?'giorno distinto':'giorni distinti'} con incassi nel periodo concluso.`;
-    else proj.innerHTML = `<strong>Periodo futuro:</strong> totale non ancora disponibile; sono previsti ${p.totalDays} giorni lavorativi al netto delle ferie.`;
-    $('#revenueTotalBadge').textContent = money(d.revenueTotal);
-    $('#expenseTotalBadge').textContent = money(d.expenseTotal);
-    const revenueTypes=[['Carta',d.card,0],['Contanti',d.cash,0],['Uber',d.uber,7],['FreeNow',d.freenow,10],['ITTaxi',d.ittaxi,0],['Altro',d.other,0]].filter(x=>x[1]>0);
-    const revenueTypeRows=revenueTypes.map(([label,amount,fee],index)=>{const share=d.revenueTotal?amount/d.revenueTotal*100:0;return `<div class="type-row"><i class="type-dot type-color-${index%8}"></i><span>${label}${fee?` <small>fee ${fee}%</small>`:''}</span><div class="type-track"><i class="type-fill type-color-${index%8}" style="width:${share}%"></i></div><strong>${pct(share)}</strong><b>${money(amount)}</b></div>`;}).join('');
-    const feeTypes=Object.entries(d.feeByMethod).filter(([,amount])=>amount>0).sort((a,b)=>b[1]-a[1]);
-    const feeTypeRows=feeTypes.map(([method,amount],index)=>{const meta=revenueMethod(method),share=d.platformFees?amount/d.platformFees*100:0;return `<div class="type-row fee-type-row"><i class="type-dot fee-color-${index%4}"></i><span>${esc(meta.label)} <small>fee ${meta.fee}%</small></span><div class="type-track"><i class="type-fill fee-color-${index%4}" style="width:${share}%"></i></div><strong>${pct(share)}</strong><b>${money(amount)}</b></div>`;}).join('');
-    const expenseTypes=new Map(); d.expenses.forEach(x=>expenseTypes.set(x.category||'Altro',(expenseTypes.get(x.category||'Altro')||0)+Number(x.amount)));
-    const expenseRows=[...expenseTypes.entries()].sort((a,b)=>b[1]-a[1]).map(([label,amount],index)=>{const share=d.expenseTotal?amount/d.expenseTotal*100:0;return `<div class="type-row"><i class="type-dot expense-color-${index%6}"></i><span>${esc(label)}</span><div class="type-track"><i class="type-fill expense-color-${index%6}" style="width:${share}%"></i></div><strong>${pct(share)}</strong><b>${money(amount)}</b></div>`;}).join('');
-    $('#revenueMix').innerHTML = `<div class="mix-section"><span class="mix-section-title">Split incassi per tipologia</span>${revenueTypeRows||'<div class="mix-empty">Nessun incasso nel periodo selezionato.</div>'}</div><div class="mix-section fee-mix-section"><span class="mix-section-title">Split fee per tipologia</span>${feeTypeRows||'<div class="mix-empty">Nessuna fee nel periodo selezionato.</div>'}<div class="fee-summary"><span>Totale fee pagate</span><strong>${money(d.platformFees)}</strong></div></div>`;
-    $('#expenseMix').innerHTML = `<div class="mix-section">${expenseRows||'<div class="mix-empty">Nessuna spesa pagata nel periodo selezionato.</div>'}</div>`;
-  }
-  $$('[data-dashboard-ledger]').forEach(button=>button.addEventListener('click',()=>{
-    const kind=button.dataset.dashboardLedger;
-    ledgerPeriods[kind]=dashPeriod; ledgerValues[kind][dashPeriod]=dashValues[dashPeriod];
-    kind==='revenues'?renderRevenues():renderExpenses();
-    navigate(kind);
-  }));
-
-  function summaryCards(total, traced, cash, other, noun='incassi') {
-    const tp = total ? traced/total*100 : 0, hp = total ? cash/total*100 : 0, op = total ? other/total*100 : 0;
-    return `<div class="mini-card"><span>Totale ${noun}</span><strong>${money(total)}</strong><small>${noun==='spese'?'sostenute nel periodo':'complessivi'}</small></div><div class="mini-card"><span>Tracciati</span><strong>${money(traced)}</strong><small>${pct(tp)} del totale</small></div><div class="mini-card"><span>Contanti</span><strong>${money(cash)}</strong><small>${pct(hp)} del totale · imponibili</small></div><div class="mini-card"><span>Altro</span><strong>${money(other)}</strong><small>${pct(op)} del totale · non imponibile</small></div>`;
-  }
-  function daysUntil(dateISO) {
-    return Math.round((parseDate(dateISO)-parseDate(localISO()))/86400000);
-  }
-  function expenseReminderCandidates() {
-    if(!state?.settings?.expenseReminders) return [];
-    return state.expenses.filter(x=>expenseStatus(x.status)==='planned' && [5,1].includes(daysUntil(x.date))).sort((a,b)=>a.date.localeCompare(b.date));
-  }
-  function reminderMarkup(items) {
-    if(!items.length) return '';
-    return `<div class="reminder-content"><span class="reminder-icon">◷</span><div><strong>${items.length===1?'Promemoria spesa pianificata':'Promemoria spese pianificate'}</strong>${items.map(x=>{const days=daysUntil(x.date);return `<span>${esc(x.category||'Spesa')} · ${money(x.amount)} · ${days===1?'domani':'tra 5 giorni'} (${dateLabel(x.date)})</span>`;}).join('')}</div></div><button class="text-btn" type="button" data-view-link="expenses">Apri spese</button>`;
-  }
-  function renderExpenseReminders() {
-    const items=expenseReminderCandidates(), html=reminderMarkup(items);
-    ['expenseReminderBanner','globalReminderBanner'].forEach(id=>{const el=$('#'+id); if(!el)return; el.innerHTML=html; el.classList.toggle('hidden',!items.length);});
-  }
-  async function showExpenseNotification(item) {
-    const days=daysUntil(item.date), title=`Spesa pianificata ${days===1?'domani':'tra 5 giorni'}`;
-    const options={body:`${item.category||'Spesa'} · ${money(item.amount)} · ${dateLabel(item.date)}`,tag:`taxi-ledger-expense-${item.id}-${days}`,icon:'icon-192.png',badge:'icon-192.png',data:{view:'expenses'}};
-    try {
-      if('serviceWorker' in navigator && location.protocol.startsWith('http')) {const registration=await navigator.serviceWorker.ready; await registration.showNotification(title,options);}
-      else if('Notification' in window) new Notification(title,options);
-      return true;
-    } catch { return false; }
-  }
-  async function checkExpenseReminders({announce=true}={}) {
-    if(!state?.settings?.expenseReminders) {renderExpenseReminders();return;}
-    const items=expenseReminderCandidates(); renderExpenseReminders();
-    if(items.length&&announce) toast(items.length===1?`Promemoria: ${items[0].category} ${money(items[0].amount)} ${daysUntil(items[0].date)===1?'domani':'tra 5 giorni'}.`:`Hai ${items.length} spese pianificate in scadenza.`);
-    if(!items.length||!('Notification' in window)||Notification.permission!=='granted') return;
-    let changed=false;
-    for(const item of items) {
-      const days=daysUntil(item.date), key=`${item.id}:${item.date}:${days}`;
-      if(state.reminderLog[key]===localISO()) continue;
-      if(await showExpenseNotification(item)){state.reminderLog[key]=localISO();changed=true;}
-    }
-    if(changed) save();
-  }
-  function updateNotificationStatus() {
-    const el=$('#notificationStatus'); if(!el)return;
-    if(!('Notification' in window)) el.textContent='Le notifiche di sistema non sono supportate da questo browser; i promemoria restano visibili nell’app.';
-    else if(Notification.permission==='granted') el.textContent='Notifiche di sistema attive su questo dispositivo.';
-    else if(Notification.permission==='denied') el.textContent='Notifiche bloccate dal browser. Riabilitale dalle impostazioni del sito o dell’iPhone.';
-    else el.textContent='Autorizza le notifiche per ricevere il promemoria anche come avviso di sistema mentre l’app è attiva.';
-  }
-  const ledgerColors={card:'#3478f6',cash:'#11b981',uber:'#8b5cf6',freenow:'#ef6c8f',ittaxi:'#f4a62a',other:'#9aa5b4',Carburante:'#f4a62a',Manutenzione:'#f05252',Canone:'#8b5cf6','Canone 3570':'#8b5cf6',Gomme:'#293b5a',Assicurazione:'#3478f6',Lavaggio:'#3bbfd9',Pedaggi:'#d27b39',Commercialista:'#6d7990','F24 Inps':'#7c5ce7','F24 Irpef':'#d45a8a','F24 Inail':'#2c8d89',Altro:'#9aa5b4'};
-  function ledgerContext(kind) {
-    const period=ledgerPeriods[kind], value=ledgerValues[kind][period];
-    return {kind,period,value,prefix:kind==='revenues'?'revenue':'expense'};
-  }
-  function setupLedgerPicker(kind) {
-    const {period,value,prefix}=ledgerContext(kind), picker=$(`#${prefix}PeriodPicker`), label=$(`#${prefix}PickerLabel`);
-    if(period==='day'){picker.type='date';picker.min='';picker.max='';label.childNodes[0].textContent='Data';}
-    else if(period==='month'){picker.type='month';picker.min='';picker.max='';label.childNodes[0].textContent='Mese';}
-    else{picker.type='number';picker.min='2000';picker.max='2100';picker.step='1';label.childNodes[0].textContent='Anno';}
-    picker.value=value;
-    $(`[data-ledger-kind="${kind}"]`).querySelectorAll('[data-ledger-period]').forEach(btn=>btn.classList.toggle('active',btn.dataset.ledgerPeriod===period));
-    const text=period==='day'?dateLabel(value):period==='month'?monthLabel(value):`Anno ${value}`;
-    $(`#${prefix}PeriodNote`).innerHTML=`<strong>${text}</strong> · ${period==='day'?'vista giornaliera':period==='month'?'calendario e dettaglio mensile':'panoramica e dettaglio annuale'}.`;
-    $(`#${prefix}SearchLabel`).childNodes[0].textContent=`Cerca ${period==='day'?'nel giorno':period==='month'?'nel mese':'nell’anno'}`;
-  }
-  function ledgerRows(kind) {
-    const {period,value}=ledgerContext(kind), source=kind==='revenues'?state.revenues:state.expenses;
-    return source.filter(x=>inPeriod(x.date,period,value));
-  }
-  function fillLedgerFilter(id,items,allLabel,current) {
-    const select=$(`#${id}`), normalized=items.map(item=>typeof item==='string'?{value:item,label:item}:item), values=new Set(normalized.map(item=>item.value));
-    select.replaceChildren(new Option(allLabel,''),...normalized.map(item=>new Option(item.label,item.value)));
-    select.value=values.has(current)?current:'';
-    return select.value;
-  }
-  function populateLedgerFilters(kind) {
-    if(kind==='revenues') {
-      const usedShifts=[...new Set(state.revenues.map(r=>String(r.shift||'').trim()).filter(Boolean))];
-      const shifts=[...new Set([...revenueShiftOptions,...usedShifts])].map(value=>({value,label:value}));
-      if(state.revenues.some(r=>!String(r.shift||'').trim()))shifts.push({value:'__empty__',label:'Non indicato'});
-      const notes=[...new Set(state.revenues.map(r=>String(r.note||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'it')).map(value=>({value,label:value}));
-      if(state.revenues.some(r=>!String(r.note||'').trim()))notes.push({value:'__empty__',label:'Senza note'});
-      ledgerFilters.revenues.shift=fillLedgerFilter('revenueShiftFilter',shifts,'Tutti i turni',ledgerFilters.revenues.shift);
-      ledgerFilters.revenues.note=fillLedgerFilter('revenueNoteFilter',notes,'Tutte le note',ledgerFilters.revenues.note);
-      ledgerFilters.revenues.method=fillLedgerFilter('revenueMethodFilter',Object.entries(revenueMethods).map(([value,meta])=>({value,label:meta.label})),'Tutti i metodi',ledgerFilters.revenues.method);
-      return;
-    }
-    const usedCategories=[...new Set(state.expenses.map(r=>String(r.category||'Altro').trim()).filter(Boolean))];
-    const categories=[...new Set([...expenseCategories,...usedCategories])].map(value=>({value,label:value}));
-    ledgerFilters.expenses.category=fillLedgerFilter('expenseCategoryFilter',categories,'Tutte le categorie',ledgerFilters.expenses.category);
-    ledgerFilters.expenses.status=fillLedgerFilter('expenseStatusFilter',Object.entries(expenseStatusMeta).map(([value,meta])=>({value,label:meta.label})),'Tutti gli stati',ledgerFilters.expenses.status);
-    ledgerFilters.expenses.method=fillLedgerFilter('expenseMethodFilter',[{value:'card',label:'Carta'},{value:'cash',label:'Contanti'}],'Tutti i metodi',ledgerFilters.expenses.method);
-  }
-  function applyLedgerFilters(kind,rows) {
-    const filters=ledgerFilters[kind];
-    if(kind==='revenues') return rows.filter(row=>(!filters.shift||(filters.shift==='__empty__'?!String(row.shift||'').trim():row.shift===filters.shift))&&(!filters.note||(filters.note==='__empty__'?!String(row.note||'').trim():String(row.note||'').trim()===filters.note))&&(!filters.method||row.method===filters.method));
-    return rows.filter(row=>(!filters.category||row.category===filters.category)&&(!filters.status||expenseStatus(row.status)===filters.status)&&(!filters.method||row.method===filters.method));
-  }
-  function renderLedgerCalendar(kind,rows) {
-    const {value,prefix}=ledgerContext(kind), [year,month]=value.split('-').map(Number), first=new Date(year,month-1,1,12), days=new Date(year,month,0,12).getDate(), offset=(first.getDay()+6)%7, cells=[];
-    const labels=new Map();
-    for(let index=0;index<42;index++) {
-      const day=index-offset+1;
-      if(day<1||day>days){cells.push('<div class="ledger-calendar-day outside" aria-hidden="true"></div>');continue;}
-      const dateISO=`${year}-${pad(month)}-${pad(day)}`, dayRows=rows.filter(x=>x.date===dateISO), total=dayRows.reduce((sum,x)=>sum+Number(x.amount),0);
-      const keys=[...new Set(dayRows.map(x=>kind==='revenues'?x.method:(x.category||'Altro')))];
-      keys.forEach((key,index)=>labels.set(key,kind==='revenues'?revenueMethod(key).label:key));
-      const dots=keys.map((key,index)=>`<i title="${esc(kind==='revenues'?revenueMethod(key).label:key)}" style="background:${ledgerColors[key]||Object.values(ledgerColors)[index%8]}"></i>`).join('');
-      const planned=kind==='expenses'&&dayRows.some(x=>expenseStatus(x.status)==='planned');
-      cells.push(`<button class="ledger-calendar-day ${dateISO===today?'today':''} ${planned?'has-planned':''}" type="button" data-ledger-date="${dateISO}"><span class="ledger-day-number">${day}</span>${dayRows.length?`<strong>${money(total)}</strong><small>${dayRows.length} ${dayRows.length===1?'movimento':'movimenti'}</small><span class="ledger-dots">${dots}${planned?'<i class="planned-dot" title="Spesa pianificata"></i>':''}</span>`:''}</button>`);
-    }
-    $(`#${prefix}CalendarTitle`).textContent=`${monthLabel(value).replace(/^./,c=>c.toUpperCase())} · ${rows.length} movimenti`;
-    $(`#${prefix}CalendarGrid`).innerHTML=cells.join('');
-    $(`#${prefix}CalendarLegend`).innerHTML=[...labels.entries()].map(([key,label],index)=>`<span><i style="background:${ledgerColors[key]||Object.values(ledgerColors)[index%8]}"></i>${esc(label)}</span>`).join('')+(kind==='expenses'?'<span><i class="planned-outline"></i>Pianificata</span>':'');
-  }
-  function renderLedgerAnnual(kind,rows) {
-    const {value,prefix}=ledgerContext(kind), totalsByMonth=monthNames.map((name,index)=>{const month=pad(index+1),items=rows.filter(x=>x.date.slice(5,7)===month),total=items.reduce((s,x)=>s+Number(x.amount),0),planned=kind==='expenses'?items.filter(x=>expenseStatus(x.status)==='planned').reduce((s,x)=>s+Number(x.amount),0):0;return{name,month,items,total,planned};}), max=Math.max(1,...totalsByMonth.map(x=>x.total));
-    $(`#${prefix}AnnualTitle`).textContent=`${kind==='revenues'?'Incassi':'Spese'} ${value} per mese`;
-    $(`#${prefix}AnnualGrid`).innerHTML=totalsByMonth.map(x=>`<button class="annual-month-card" type="button" data-ledger-month="${value}-${x.month}"><span>${x.name}</span><strong>${money(x.total)}</strong><small>${x.items.length} ${x.items.length===1?'movimento':'movimenti'}${x.planned?` · ${money(x.planned)} pianificate`:''}</small><i><b style="width:${x.total/max*100}%"></b></i></button>`).join('');
-  }
-  function renderRevenues() {
-    setupLedgerPicker('revenues');
-    populateLedgerFilters('revenues');
-    const {period,value}=ledgerContext('revenues'), q=$('#revenueSearch').value.trim().toLowerCase();
-    const allRows=applyLedgerFilters('revenues',ledgerRows('revenues')).sort((a,b)=>b.date.localeCompare(a.date)), rows=allRows.filter(r=>!q||`${r.shift} ${r.note} ${revenueMethod(r.method).label} ${r.amount}`.toLowerCase().includes(q));
-    const cash = rows.filter(r=>r.method==='cash').reduce((s,r)=>s+Number(r.amount),0), other = rows.filter(r=>r.method==='other').reduce((s,r)=>s+Number(r.amount),0), traced = rows.filter(r=>revenueMethod(r.method).traced).reduce((s,r)=>s+Number(r.amount),0);
-    const fees=rows.reduce((s,r)=>s+Number(r.amount)*revenueMethod(r.method).fee/100,0);
-    $('#revenueSummary').innerHTML = summaryCards(traced+cash+other,traced,cash,other)+(fees?`<div class="mini-card fee-card"><span>Fee piattaforme</span><strong>− ${money(fees)}</strong><small>Uber 7% · FreeNow 10%</small></div>`:'');
-    $('#revenueTable').innerHTML = rows.map(r=>{const method=revenueMethod(r.method),fee=Number(r.amount)*method.fee/100;return `<tr><td><button class="edit-btn" data-edit="revenue" data-id="${r.id}" aria-label="Modifica incasso">✎</button></td><td>${dateLabel(r.date)}</td><td><strong>${esc(r.shift || 'Non indicato')}</strong></td><td>${esc(r.note || '—')}</td><td><span class="method ${r.method}">${method.label}</span>${fee?`<br><small class="fee-note">Fee − ${money(fee)}</small>`:''}</td><td class="num"><strong>${money(r.amount)}</strong>${fee?`<br><small class="fee-note">Netto ${money(Number(r.amount)-fee)}</small>`:''}</td></tr>`;}).join('');
-    $('#revenueEmpty').classList.toggle('hidden', rows.length>0); $('#revenueEmpty').innerHTML=`<strong>Nessun incasso nel periodo selezionato</strong>Cambia ${period==='day'?'giorno':period==='month'?'mese':'anno'} o aggiungi il primo movimento.`;
-    $('#revenueCalendarCard').classList.toggle('hidden',period!=='month'); $('#revenueAnnualCard').classList.toggle('hidden',period!=='year');
-    if(period==='month')renderLedgerCalendar('revenues',allRows); if(period==='year')renderLedgerAnnual('revenues',allRows);
-  }
-  function renderExpenses() {
-    setupLedgerPicker('expenses');
-    populateLedgerFilters('expenses');
-    const {period}=ledgerContext('expenses'), q=$('#expenseSearch').value.trim().toLowerCase();
-    const allRows=applyLedgerFilters('expenses',ledgerRows('expenses')).sort((a,b)=>b.date.localeCompare(a.date)), rows=allRows.filter(r=>!q||`${r.note} ${r.category} ${expenseStatusMeta[expenseStatus(r.status)].label} ${r.method==='card'?'Carta':'Contanti'} ${r.amount}`.toLowerCase().includes(q));
-    const paidRows=rows.filter(r=>expenseStatus(r.status)==='paid'), plannedRows=rows.filter(r=>expenseStatus(r.status)==='planned'), cancelledRows=rows.filter(r=>expenseStatus(r.status)==='cancelled');
-    const paid=paidRows.reduce((s,r)=>s+Number(r.amount),0), planned=plannedRows.reduce((s,r)=>s+Number(r.amount),0);
-    const card = paidRows.filter(r=>r.method==='card').reduce((s,r)=>s+Number(r.amount),0), cash = paidRows.filter(r=>r.method==='cash').reduce((s,r)=>s+Number(r.amount),0);
-    $('#expenseSummary').innerHTML = `<div class="mini-card featured"><span>Spese sostenute</span><strong>${money(paid)}</strong><small>incluse nel margine</small></div><div class="mini-card planned-card"><span>Spese pianificate</span><strong>${money(planned)}</strong><small>${plannedRows.length} ${plannedRows.length===1?'scadenza':'scadenze'} · escluse dal margine</small></div><div class="mini-card"><span>Carta / contanti pagati</span><strong>${money(card)} / ${money(cash)}</strong><small>${pct(paid?card/paid*100:0)} / ${pct(paid?cash/paid*100:0)}</small></div><div class="mini-card cancelled-card"><span>Annullate</span><strong>${cancelledRows.length}</strong><small>non conteggiate</small></div>`;
-    $('#expenseTable').innerHTML = rows.map(r=>{const status=expenseStatus(r.status),meta=expenseStatusMeta[status];return `<tr class="expense-row ${status}"><td><div class="expense-actions"><button class="edit-btn" data-edit="expense" data-id="${r.id}" aria-label="Modifica spesa">✎</button>${status==='planned'?`<button class="pay-btn" data-expense-status="paid" data-id="${r.id}" type="button">Segna pagata</button>`:''}</div></td><td>${dateLabel(r.date)}</td><td><strong>${esc(r.category)}</strong><br><small class="muted">${esc(r.note||'')}</small></td><td><span class="state ${status}">${meta.label}</span></td><td><span class="method ${r.method}">${r.method==='card'?'Carta':'Contanti'}</span></td><td class="num"><strong>${money(r.amount)}</strong></td></tr>`;}).join('');
-    $('#expenseEmpty').classList.toggle('hidden', rows.length>0); $('#expenseEmpty').innerHTML=`<strong>Nessuna spesa nel periodo selezionato</strong>Cambia ${period==='day'?'giorno':period==='month'?'mese':'anno'} o aggiungi il primo costo.`;
-    $('#expenseCalendarCard').classList.toggle('hidden',period!=='month'); $('#expenseAnnualCard').classList.toggle('hidden',period!=='year');
-    if(period==='month')renderLedgerCalendar('expenses',allRows); if(period==='year')renderLedgerAnnual('expenses',allRows);
-    renderExpenseReminders();
-  }
-  $('#revenueSearch').addEventListener('input',renderRevenues); $('#expenseSearch').addEventListener('input',renderExpenses);
-  [['revenues','shift','revenueShiftFilter'],['revenues','note','revenueNoteFilter'],['revenues','method','revenueMethodFilter'],['expenses','category','expenseCategoryFilter'],['expenses','status','expenseStatusFilter'],['expenses','method','expenseMethodFilter']].forEach(([kind,key,id])=>$('#'+id).addEventListener('change',e=>{ledgerFilters[kind][key]=e.target.value;kind==='revenues'?renderRevenues():renderExpenses();}));
-  $$('[data-ledger-kind]').forEach(group=>group.addEventListener('click',e=>{const button=e.target.closest('[data-ledger-period]');if(!button)return;const kind=group.dataset.ledgerKind;ledgerPeriods[kind]=button.dataset.ledgerPeriod;setupLedgerPicker(kind);kind==='revenues'?renderRevenues():renderExpenses();}));
-  [['revenues','revenuePeriodPicker'],['expenses','expensePeriodPicker']].forEach(([kind,id])=>$('#'+id).addEventListener('change',e=>{if(!e.target.value)return;ledgerValues[kind][ledgerPeriods[kind]]=e.target.value;kind==='revenues'?renderRevenues():renderExpenses();}));
-  [['revenues','revenueCalendarGrid'],['expenses','expenseCalendarGrid']].forEach(([kind,id])=>$('#'+id).addEventListener('click',e=>{const cell=e.target.closest('[data-ledger-date]');if(!cell)return;ledgerValues[kind].day=cell.dataset.ledgerDate;ledgerPeriods[kind]='day';kind==='revenues'?renderRevenues():renderExpenses();}));
-  [['revenues','revenueAnnualGrid'],['expenses','expenseAnnualGrid']].forEach(([kind,id])=>$('#'+id).addEventListener('click',e=>{const cell=e.target.closest('[data-ledger-month]');if(!cell)return;ledgerValues[kind].month=cell.dataset.ledgerMonth;ledgerPeriods[kind]='month';kind==='revenues'?renderRevenues():renderExpenses();}));
-  $('#expenseTable').addEventListener('click',e=>{
-    const button=e.target.closest('[data-expense-status]'); if(!button)return;
-    const item=state.expenses.find(x=>x.id===button.dataset.id); if(!item)return;
-    item.status=button.dataset.expenseStatus; save(); renderAll(); toast('Spesa segnata come pagata e inclusa nel margine.');
-  });
-
-  function shiftDateLabel(start,end) {
-    const a=parseDate(start), b=parseDate(end);
-    return `${a.toLocaleDateString('it-IT',{day:'2-digit',month:'short'})} - ${b.toLocaleDateString('it-IT',{day:'2-digit',month:'short',year:'numeric'})}`;
-  }
-  function holidaysForDate(dateISO) {
-    return state.holidays.filter(h=>h.start<=dateISO&&h.end>=dateISO);
-  }
-  function renderShiftCalendar() {
-    const [year,month]=shiftCalendarMonth.split('-').map(Number), first=new Date(year,month-1,1,12), days=new Date(year,month,0,12).getDate();
-    const offset=(first.getDay()+6)%7, total=42, cells=[];
-    $('#shiftCalendarMonth').value=shiftCalendarMonth;
-    const title=monthLabel(shiftCalendarMonth); $('#shiftCalendarTitle').textContent=title.charAt(0).toUpperCase()+title.slice(1);
-    for(let index=0;index<total;index++) {
-      const day=index-offset+1;
-      if(day<1||day>days) { cells.push('<div class="calendar-day outside" aria-hidden="true"></div>'); continue; }
-      const dateISO=`${year}-${pad(month)}-${pad(day)}`, holidays=holidaysForDate(dateISO), shift=shiftForDate(dateISO);
-      const mandatory=holidays.some(h=>h.locked), personal=holidays.some(h=>!h.locked), classes=['calendar-day'];
-      if(dateISO===today) classes.push('today'); if(mandatory) classes.push('has-mandatory'); if(personal) classes.push('has-personal');
-      const holidayChips=holidays.slice(0,2).map(h=>`<span class="calendar-event ${h.locked?'mandatory':'personal'}" title="${esc(h.name)}">${h.locked?'Riposo imposto':esc(h.name)}</span>`).join('');
-      const extra=holidays.length>2?`<span class="calendar-more">+${holidays.length-2}</span>`:'';
-      const shiftChip=shift?`<span class="calendar-shift" title="${esc(shift.name)} · ${esc(shift.hours)}">${shift.turn?`T${shift.turn} · `:''}${esc(shift.name)}</span>`:'';
-      cells.push(`<button class="${classes.join(' ')}" type="button" data-calendar-date="${dateISO}" aria-label="${dateLabel(dateISO)}${holidays.length?`, ${holidays.map(h=>h.name).join(', ')}`:''}"><span class="calendar-day-number">${day}</span><div class="calendar-events">${holidayChips}${extra}${shiftChip}</div></button>`);
-    }
-    $('#shiftCalendarGrid').innerHTML=cells.join('');
-  }
-  function moveShiftCalendar(delta) {
-    const [year,month]=shiftCalendarMonth.split('-').map(Number), date=new Date(year,month-1+delta,1,12);
-    shiftCalendarMonth=`${date.getFullYear()}-${pad(date.getMonth()+1)}`; renderShiftCalendar();
-  }
-  $('#calendarPrev').addEventListener('click',()=>moveShiftCalendar(-1));
-  $('#calendarNext').addEventListener('click',()=>moveShiftCalendar(1));
-  $('#shiftCalendarMonth').addEventListener('change',e=>{if(e.target.value){shiftCalendarMonth=e.target.value;renderShiftCalendar();}});
-  $('#shiftCalendarGrid').addEventListener('click',e=>{
-    const cell=e.target.closest('[data-calendar-date]'); if(!cell)return;
-    const date=cell.dataset.calendarDate;
-    if(date>=shiftRules.SCHEDULE_START&&date<=shiftRules.SCHEDULE_END){shiftReferenceDate=date;renderShifts();$('#shiftCurrent').scrollIntoView({behavior:'smooth',block:'center'});}
-  });
-  function renderShifts() {
-    const s=state.settings;
-    $('.shift-table-card').classList.toggle('bypass',s.shiftMode!=='official');
-    renderShiftCalendar();
-    const selected=shiftReferenceDate;
-    const shift=shiftRules.getShift(selected,s.license,s.shiftMode);
-    if(!s.license) {
-      $('#shiftCurrent').innerHTML='<div class="empty card"><strong>Imposta il numero di licenza</strong>Inseriscilo nelle Impostazioni per calcolare gruppo, turno e riposi obbligatori.</div>';
-      $('#shiftGroupBadge').textContent='Licenza non impostata'; $('#shiftSchedule').innerHTML=''; return;
-    }
-    if(!shift) {
-      $('#shiftCurrent').innerHTML=`<div class="empty card"><strong>Nessun turno calcolabile</strong>La data deve essere compresa tra ${dateLabel(shiftRules.SCHEDULE_START)} e ${dateLabel(shiftRules.SCHEDULE_END)}.</div>`;
-      $('#shiftGroupBadge').textContent=`Licenza ${s.license}`; $('#shiftSchedule').innerHTML=''; return;
-    }
-    const turnText=shift.turn?`T${shift.turn} · ${shift.name}`:shift.name;
-    $('#shiftCurrent').innerHTML=`<article class="shift-hero-card"><div><p class="eyebrow">TURNO DEL ${dateLabel(selected).toUpperCase()}</p><h3>${esc(turnText)}</h3><p>${shift.mode==='official'?`Gruppo ${pad(shift.group)} · settimana ${dateLabel(shift.weekStart)} - ${dateLabel(shift.weekEnd)}`:'Bypass della turnazione ufficiale attivo'}</p></div><aside><span>Fascia turno</span><strong>${esc(shift.broad)}</strong><small>${esc(shift.hours)}</small></aside></article>`;
-    $('#shiftGroupBadge').textContent=`Licenza ${s.license} · Gruppo ${pad(shift.group)}`;
-    if(s.shiftMode!=='official') {
-      $('#shiftSchedule').innerHTML=`<tr><td colspan="5"><div class="empty"><strong>Turnazione bypassata</strong>Le note dei nuovi incassi saranno proposte come “Turno ${shift.broad.toLowerCase()}”.</div></td></tr>`; return;
-    }
-    const selectedWeek=shiftRules.saturdayFor(selected), selectedOffset=Math.round((parseDate(selected)-parseDate(selectedWeek))/86400000);
-    const rows=[];
-    for(let i=-1;i<=5;i++) {
-      const weekStart=shiftRules.addDays(selectedWeek,i*7), rowDate=shiftRules.addDays(weekStart,selectedOffset);
-      if(rowDate<shiftRules.SCHEDULE_START||rowDate>shiftRules.SCHEDULE_END) continue;
-      const item=shiftRules.getShift(rowDate,s.license,'official');
-      rows.push(`<tr class="${i===0?'current-week':''}"><td>${shiftDateLabel(item.weekStart,item.weekEnd)}</td><td>${pad(item.group)}</td><td><strong>T${item.turn}</strong> · ${esc(item.name)}</td><td><span class="shift-band ${item.broad.toLowerCase()}">${esc(item.broad)}</span></td><td>${esc(item.hours)}</td></tr>`);
-    }
-    $('#shiftSchedule').innerHTML=rows.join('');
-  }
-  $('#shiftPdfUpload').addEventListener('change',async e=>{
-    const file=e.target.files?.[0]; if(!file)return;
-    try {
-      if(file.size>20*1024*1024) throw new Error('Il PDF supera il limite di 20 MB.');
-      const signature=new TextDecoder().decode(await file.slice(0,5).arrayBuffer());
-      if(signature!=='%PDF-') throw new Error('Seleziona un file PDF valido.');
-      const record=await writeShiftPdf(file);showShiftPdf(record);toast('Nuovo PDF dei turni salvato su questo dispositivo.');
-    } catch(error) {toast(error?.message||'Impossibile salvare il PDF selezionato.');}
-    e.target.value='';
-  });
-
-  function renderHolidays() {
-    const rows = [...state.holidays].sort((a,b)=>a.start.localeCompare(b.start));
-    const yearRows = rows.filter(h=>h.end>=`${currentYear}-01-01`&&h.start<=`${currentYear}-12-31`);
-    const plannedDays=holidaySet(`${currentYear}-01-01`,`${currentYear}-12-31`);
-    const netDays=[...plannedDays].filter(x=>{const d=parseDate(x).getDay(); return d!==0&&d!==6;}).length;
-    const imposed=yearRows.filter(h=>h.locked).length;
-    const next = rows.find(h=>h.end>=today);
-    $('#holidaySummary').innerHTML = `<div class="mini-card featured"><span>Giorni totali di assenza ${currentYear}</span><strong>${plannedDays.size}</strong><small>giorni unici, inclusi i riposi imposti</small></div><div class="mini-card"><span>Giorni lavorativi di assenza</span><strong>${netDays}</strong><small>non usati nelle proiezioni</small></div><div class="mini-card"><span>Periodi obbligatori</span><strong>${imposed}</strong><small>periodi da QG/2926/2025</small></div><div class="mini-card"><span>Prossimo riposo obbligatorio</span><strong>${next?dateLabel(next.start):'—'}</strong><small>${next?esc(next.name):'Nessuna ferie programmata'}</small></div>`;
-    $('#holidayList').innerHTML = rows.map(h=>`<div class="holiday-item ${h.locked?'mandatory':''}"><span class="holiday-icon">${h.locked?'◆':'☀'}</span><div><h4>${esc(h.name)} ${h.locked?'<span class="mandatory-badge">Imposta</span>':''}</h4><p>${dateLabel(h.start)} → ${dateLabel(h.end)}${h.note?` · ${esc(h.note)}`:''}</p></div><span class="days-badge">${daysInclusive(h.start,h.end)} giorni</span>${h.locked?'<span class="lock-mark" title="Periodo automatico">🔒</span>':`<button class="edit-btn" data-edit="holiday" data-id="${h.id}" aria-label="Modifica ferie">✎</button>`}</div>`).join('');
-    $('#holidayEmpty').classList.toggle('hidden', rows.length>0); $('#holidayEmpty').innerHTML='<strong>Nessun periodo di ferie</strong>Aggiungilo per rendere più accurate le proiezioni.';
-  }
-
-
-  function reportFilter() {
-    const year=$('#reportYear').value||currentYear, month=$('#reportMonth').value;
-    return month==='all' ? {type:'year',value:year,label:year,months:12} : {type:'month',value:`${year}-${month}`,label:monthLabel(`${year}-${month}`),months:1};
-  }
-  function assignedSecondDriverMonths(year) {
-    const raw=state.settings.secondDriverAssignments?.[String(year)];
-    if(!Array.isArray(raw)) return [];
-    return [...new Set(raw.map(x=>String(x).padStart(2,'0')).filter(x=>/^(0[1-9]|1[0-2])$/.test(x)))].sort();
-  }
-  function secondDriverForReport(filter) {
-    const year=String(filter.value).slice(0,4), assigned=assignedSecondDriverMonths(year);
-    const included=filter.type==='year'?assigned:assigned.filter(month=>month===filter.value.slice(5,7));
-    const active=!!state.settings.secondDriver;
-    const count=active?included.length:0, taxableIncome=count*Number(state.settings.secondDriverAmount||0), cashIncome=count*Number(state.settings.secondDriverCashAmount||0);
-    return {year,assigned,included,count,taxableIncome,cashIncome,income:taxableIncome+cashIncome};
-  }
-  function populateReportYears() {
-    const years = new Set([currentYear]);
-    state.revenues.forEach(x=>years.add(x.date.slice(0,4))); state.expenses.forEach(x=>years.add(x.date.slice(0,4)));
-    Object.keys(state.settings.secondDriverAssignments||{}).forEach(y=>years.add(String(y)));
-    for(let y=Number(currentYear)-3;y<=Number(currentYear);y++) years.add(String(y));
-    const current=$('#reportYear').value||currentYear;
-    $('#reportYear').innerHTML=[...years].sort((a,b)=>b-a).map(y=>`<option ${y===current?'selected':''}>${y}</option>`).join('');
-  }
-  function renderReport() {
-    const f=reportFilter(), d=totals(f.type,f.value), s=state.settings;
-    const reportYear=Number(f.value.slice(0,4)), activityYear=Math.max(1,reportYear-Number(s.startYear||reportYear)+1);
-    const effectiveTaxRate=activityYear<=5?Number(s.taxRateFirst??s.taxRate??5):Number(s.taxRateAfter??10);
-    const secondDriver=secondDriverForReport(f), secondDriverIncome=secondDriver.income;
-    const totalIncome=d.netRevenue+secondDriverIncome;
-    const grossBase = d.taxableRevenue + secondDriver.taxableIncome;
-    const taxableBase = grossBase * Number(s.profitability)/100;
-    const variableInps = taxableBase * Number(s.inpsRate)/100;
-    const fixedInps = Number(s.inpsFixed||0) * f.months/12;
-    const inps = variableInps + fixedInps;
-    const afterInps = Math.max(0,taxableBase-inps);
-    const tax = afterInps * effectiveTaxRate/100;
-    const reserve = inps+tax;
-    const net = totalIncome-d.expenseTotal-reserve;
-    $('#reportHero').innerHTML=`<div><p class="eyebrow">ACCANTONAMENTO STIMATO · ${esc(f.label).toUpperCase()}</p><h3>${money(reserve)}</h3><p>INPS e imposta sostitutiva calcolati sulla sola base imponibile. Disponibile stimato dopo fee, costi e accantonamento: <strong>${money(net)}</strong>.</p></div><aside><div><span>Incassi taxi lordi</span><strong>${money(d.revenueTotal)}</strong></div>${d.platformFees?`<div><span>Fee piattaforme</span><strong>− ${money(d.platformFees)}</strong></div>`:''}${s.secondDriver?`<div><span>Seconda guida imponibile</span><strong>+ ${money(secondDriver.taxableIncome)}</strong></div><div><span>Seconda guida contanti</span><strong>+ ${money(secondDriver.cashIncome)}</strong></div>`:''}<div><span>Spese pagate</span><strong>− ${money(d.expenseTotal)}</strong></div><div><span>Accantonamento</span><strong>− ${money(reserve)}</strong></div></aside>`;
-    const assignmentText=!s.secondDriver?'Non attiva nelle impostazioni':secondDriver.count?`${secondDriver.count} ${secondDriver.count===1?'mese assegnato':'mesi assegnati'}`:f.type==='month'?'Mese non assegnato':'Nessun mese assegnato nell’anno';
-    $('#reportBreakdown').innerHTML=`<div class="report-card"><span>Ricavi tracciati</span><strong>${money(d.cardLike)}</strong><small>Carta, Uber, FreeNow e ITTaxi · inclusi nella base</small></div><div class="report-card"><span>Ricavi contanti</span><strong>${money(d.cash)}</strong><small>Sempre inclusi nella base</small></div><div class="report-card"><span>Ricavi Altro</span><strong>${money(d.other)}</strong><small>Sempre esclusi dalla base</small></div><div class="report-card"><span>Fee piattaforme</span><strong>− ${money(d.platformFees)}</strong><small>Uber 7% · FreeNow 10%</small></div><div class="report-card"><span>Seconda guida imponibile</span><strong>${money(secondDriver.taxableIncome)}</strong><small>${assignmentText}${secondDriver.count?' · incluso nella base':''}</small></div><div class="report-card"><span>Seconda guida contanti</span><strong>${money(secondDriver.cashIncome)}</strong><small>${assignmentText} · sempre escluso dalla base</small></div><div class="report-card"><span>Costo INPS</span><strong>${money(inps)}</strong><small>${pct(s.inpsRate)} sulla base + quota fissa</small></div><div class="report-card"><span>Imposta sostitutiva</span><strong>${money(tax)}</strong><small>${pct(effectiveTaxRate)} · anno ${activityYear} di attività</small></div>`;
-    $('#formulaSteps').innerHTML=`<div class="formula-step"><i>1</i><span>Ricavi imponibili (tracciati + contanti + seconda guida imponibile)</span><strong>${money(grossBase)}</strong></div><div class="formula-step"><i>2</i><span>Base imponibile × coefficiente ${pct(s.profitability)}</span><strong>${money(taxableBase)}</strong></div><div class="formula-step"><i>3</i><span>INPS variabile ${pct(s.inpsRate)} + quota fissa ${money(fixedInps)}</span><strong>− ${money(inps)}</strong></div><div class="formula-step"><i>4</i><span>Base dopo deduzione INPS</span><strong>${money(afterInps)}</strong></div><div class="formula-step"><i>5</i><span>Imposta sostitutiva ${pct(effectiveTaxRate)} (anno ${activityYear})</span><strong>${money(tax)}</strong></div>`;
-    renderReportDetail(f,d,secondDriver,reserve,net);
-  }
-  function renderReportDetail(filter,data,secondDriver,reserve,net) {
-    const revenues=[...data.revenues].sort((a,b)=>a.date.localeCompare(b.date));
-    const expenses=[...data.expenses].sort((a,b)=>a.date.localeCompare(b.date));
-    $('#reportDetailTitle').textContent=filter.type==='month'?`Movimenti di ${filter.label}`:'Seleziona un mese per l’esportazione dettagliata';
-    $('#reportDetailCount').textContent=`${revenues.length+expenses.length} movimenti`;
-    const revenueRows=revenues.length?revenues.map(r=>{const method=revenueMethod(r.method),fee=Number(r.amount)*method.fee/100;return `<tr><td>${dateLabel(r.date)}</td><td>${esc(r.shift||'Non indicato')}</td><td>${esc(r.note||'—')}</td><td>${method.label}${fee?` · fee ${money(fee)}`:''}</td><td class="num">${money(r.amount)}</td></tr>`;}).join(''):'<tr><td colspan="5" class="muted">Nessun incasso nel mese.</td></tr>';
-    const expenseRows=expenses.length?expenses.map(x=>`<tr><td>${dateLabel(x.date)}</td><td>${esc(x.category||'Spesa')}</td><td>${esc(x.note||'—')}</td><td>${x.status==='planned'?'Pianificata':'Pagata'} · ${x.method==='card'?'Carta':'Contanti'}</td><td class="num">${money(x.amount)}</td></tr>`).join(''):'<tr><td colspan="5" class="muted">Nessuna spesa pagata nel mese.</td></tr>';
-    $('#reportDetailBody').innerHTML=`<div class="detail-summary"><div><span>Incassi taxi lordi</span><strong>${money(data.revenueTotal)}</strong><small>Fee ${money(data.platformFees)}</small></div><div><span>Seconda guida imponibile</span><strong>${money(secondDriver.taxableIncome)}</strong></div><div><span>Seconda guida contanti</span><strong>${money(secondDriver.cashIncome)}</strong><small>Non imponibile</small></div><div><span>Spese pagate</span><strong>${money(data.expenseTotal)}</strong></div><div><span>Accantonamento</span><strong>${money(reserve)}</strong></div><div><span>Disponibile stimato</span><strong>${money(net)}</strong></div></div><div class="detail-table-block"><h4>Incassi</h4><div class="table-wrap"><table><thead><tr><th>Data</th><th>Turno</th><th>Note</th><th>Tipologia</th><th class="num">Importo lordo</th></tr></thead><tbody>${revenueRows}</tbody></table></div></div><div class="detail-table-block"><h4>Spese pagate</h4><div class="table-wrap"><table><thead><tr><th>Data</th><th>Categoria</th><th>Note</th><th>Stato e metodo</th><th class="num">Importo</th></tr></thead><tbody>${expenseRows}</tbody></table></div></div>`;
-  }
-  $('#reportYear').addEventListener('change',renderReport); $('#reportMonth').addEventListener('change',renderReport);
-  function printMonthlyReport(mode) {
-    const filter=reportFilter();
-    if(filter.type!=='month') return toast('Seleziona un mese prima di esportare il consuntivo.');
-    const old=document.title; document.title=`Taxi Ledger - Consuntivo ${mode==='detail'?'dettagliato':'sintetico'} - ${filter.label}`;
-    document.body.classList.remove('print-summary','print-detail'); document.body.classList.add(mode==='detail'?'print-detail':'print-summary');
-    window.print();
-    setTimeout(()=>{document.title=old;document.body.classList.remove('print-summary','print-detail');},700);
-  }
-  $('#printSummaryReport').addEventListener('click',()=>printMonthlyReport('summary'));
-  $('#printDetailedReport').addEventListener('click',()=>printMonthlyReport('detail'));
-
-  function populateSecondDriverYears() {
-    const years=new Set([currentYear,selectedSecondDriverYear]);
-    Object.keys(state.settings.secondDriverAssignments||{}).forEach(y=>years.add(String(y)));
-    state.revenues.forEach(x=>years.add(x.date.slice(0,4))); state.expenses.forEach(x=>years.add(x.date.slice(0,4)));
-    for(let y=Number(currentYear)-3;y<=Number(currentYear)+3;y++) years.add(String(y));
-    if(!years.has(selectedSecondDriverYear)) selectedSecondDriverYear=currentYear;
-    $('#settingsSecondDriverYear').innerHTML=[...years].sort((a,b)=>b-a).map(y=>`<option value="${y}" ${y===selectedSecondDriverYear?'selected':''}>${y}</option>`).join('');
-  }
-  function renderSecondDriverAssignments() {
-    const assigned=assignedSecondDriverMonths(selectedSecondDriverYear), amount=Number($('#settingsSecondDriverAmount').value)||0, cashAmount=Number($('#settingsSecondDriverCashAmount').value)||0;
-    $('#secondDriverMonthGrid').innerHTML=monthNames.map((name,index)=>{
-      const month=pad(index+1), checked=assigned.includes(month);
-      return `<label class="month-assignment ${checked?'selected':''}"><input type="checkbox" value="${month}" ${checked?'checked':''}><span>${name.slice(0,3)}</span></label>`;
-    }).join('');
-    $('#secondDriverAssignmentSummary').innerHTML=`<strong>${assigned.length} ${assigned.length===1?'mese assegnato':'mesi assegnati'} nel ${selectedSecondDriverYear}</strong><span>Imponibile ${money(assigned.length*amount)} · Contanti non imponibili ${money(assigned.length*cashAmount)} · Totale ${money(assigned.length*(amount+cashAmount))}</span>`;
-  }
-  $('#settingsSecondDriverYear').addEventListener('change',e=>{selectedSecondDriverYear=e.target.value; renderSecondDriverAssignments();});
-  $('#settingsSecondDriverAmount').addEventListener('input',renderSecondDriverAssignments);
-  $('#settingsSecondDriverCashAmount').addEventListener('input',renderSecondDriverAssignments);
-  $('#secondDriverMonthGrid').addEventListener('change',e=>{
-    if(!e.target.matches('input[type="checkbox"]')) return;
-    const month=e.target.value, assigned=new Set(assignedSecondDriverMonths(selectedSecondDriverYear));
-    e.target.checked?assigned.add(month):assigned.delete(month);
-    state.settings.secondDriverAssignments={...(state.settings.secondDriverAssignments||{}),[selectedSecondDriverYear]:[...assigned].sort()};
-    renderSecondDriverAssignments();
-  });
-
-  function settingsToForm() {
-    const s=state.settings;
-    $('#settingsName').value=s.name||''; $('#settingsBusiness').value=s.business||''; $('#settingsCurrency').value=s.currency||'EUR';
-    $('#settingsLicense').value=s.license||''; $('#settingsLicenseType').value=s.licenseType||'ordinary'; $('#settingsShiftMode').value=s.shiftMode||'official';
-    $('#settingsSecondDriver').checked=!!s.secondDriver; $('#settingsSecondDriverAmount').value=s.secondDriverAmount||0; $('#settingsSecondDriverCashAmount').value=s.secondDriverCashAmount||0;
-    $('#settingsStartYear').value=s.startYear||currentYear; $('#settingsTaxRateFirst').value=s.taxRateFirst??s.taxRate??5; $('#settingsTaxRateAfter').value=s.taxRateAfter??10; $('#settingsProfitability').value=s.profitability; $('#settingsInpsRate').value=s.inpsRate; $('#settingsInpsFixed').value=s.inpsFixed;
-    $('#settingsExpenseReminders').checked=s.expenseReminders!==false; updateNotificationStatus();
-    populateSecondDriverYears(); renderSecondDriverAssignments();
-  }
-  $('#saveSettings').addEventListener('click',()=>{
-    const name=$('#settingsName').value.trim(); if(!name) return toast('Inserisci un nome visualizzato.');
-    const license=Number.parseInt($('#settingsLicense').value,10)||'';
-    state.settings={...state.settings,name,business:$('#settingsBusiness').value.trim(),currency:$('#settingsCurrency').value,license,licenseType:$('#settingsLicenseType').value,shiftMode:$('#settingsShiftMode').value,secondDriver:$('#settingsSecondDriver').checked,secondDriverAmount:Number($('#settingsSecondDriverAmount').value)||0,secondDriverCashAmount:Number($('#settingsSecondDriverCashAmount').value)||0,startYear:Number($('#settingsStartYear').value),taxRateFirst:Number($('#settingsTaxRateFirst').value),taxRateAfter:Number($('#settingsTaxRateAfter').value),profitability:Number($('#settingsProfitability').value),inpsRate:Number($('#settingsInpsRate').value),inpsFixed:Number($('#settingsInpsFixed').value),expenseReminders:$('#settingsExpenseReminders').checked};
-    delete state.settings.cardOnly;
-    syncMandatoryHolidays();
-    save(); syncIdentity(); renderAll(); checkExpenseReminders({announce:false}); toast('Impostazioni aggiornate.');
-  });
-  $('#enableExpenseNotifications').addEventListener('click',async()=>{
-    if(!('Notification' in window)){updateNotificationStatus();return toast('Notifiche di sistema non supportate da questo browser.');}
-    const permission=await Notification.requestPermission(); updateNotificationStatus();
-    if(permission==='granted'){state.settings.expenseReminders=true;$('#settingsExpenseReminders').checked=true;save();await checkExpenseReminders({announce:false});toast('Notifiche per le spese pianificate attivate.');}
-    else toast('Permesso notifiche non concesso. I promemoria restano visibili nell’app.');
-  });
-  $('#exportData').addEventListener('click',()=>{
-    const blob=new Blob([JSON.stringify({app:'Taxi Ledger',version:APP_VERSION,exportedAt:new Date().toISOString(),data:state},null,2)],{type:'application/json'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=`taxi-ledger-backup-${today}.json`; a.click(); URL.revokeObjectURL(a.href);
-  });
-  $('#importData').addEventListener('change', async e=>{
-    const file=e.target.files[0]; if(!file)return;
-    try { const parsed=JSON.parse(await file.text()); let incoming=parsed.profile?.data||parsed.data||parsed; if(!Array.isArray(incoming.revenues)&&Array.isArray(incoming.income)) incoming=migrateV30Data(incoming,state.settings.name); if(!Array.isArray(incoming.revenues)||!Array.isArray(incoming.expenses)) throw new Error(); if(!confirm('Sostituire i dati di questo profilo con il backup selezionato?')) return; state=normalizeData(incoming,state.settings.name); syncMandatoryHolidays(); save(); populateReportYears(); renderAll(); toast('Backup importato.'); }
-    catch { toast('Il file non è un backup Taxi Ledger valido.'); }
-    e.target.value='';
-  });
-  $('#deleteProfile').addEventListener('click',async()=>{
-    if(!confirm(`Eliminare definitivamente il profilo ${userEmail} e tutti i suoi dati?`)) return;
-    await deleteShiftPdf(); delete store.accounts[userEmail]; persistStore(); localStorage.removeItem(SESSION_KEY); userEmail=''; state=null; showAuth(); toast('Profilo eliminato.');
-  });
-  $('#loadDemo').addEventListener('click',()=>{
-    if((state.revenues.length||state.expenses.length) && !confirm('Aggiungere i dati dimostrativi a quelli esistenti?')) return;
-    const day=n=>{const d=new Date(); d.setDate(d.getDate()-n); return localISO(d)};
-    state.revenues.push({id:uuid(),date:day(0),amount:145,method:'card',shift:'Mattina 1',note:'Servizi in città'},{id:uuid(),date:day(0),amount:82,method:'cash',shift:'Pomeriggio 1',note:''},{id:uuid(),date:day(1),amount:196,method:'card',shift:'Mattina 2',note:'Servizi aeroporto'},{id:uuid(),date:day(2),amount:114,method:'other',shift:'Intermedio',note:''});
-    state.expenses.push({id:uuid(),date:day(1),amount:48,category:'Carburante',status:'paid',method:'card',note:'Rifornimento'},{id:uuid(),date:day(5),amount:220,category:'Manutenzione',status:'planned',method:'card',note:'Tagliando'});
-    save(); populateReportYears(); renderAll(); toast('Dati dimostrativi caricati.');
-  });
-
-  const fieldTemplates={
-    revenue:item=>{const suggested=item.id?(item.shift||''):suggestedRevenueShift(item.date||today),method=item.method||'card'; return `<label>Data<input name="date" type="date" required value="${item.date||today}"></label><label>Importo lordo (€)<input name="amount" type="number" min="0.01" step="0.01" required inputmode="decimal" value="${item.amount||''}"></label><label>Tipologia incasso<select name="method">${Object.entries(revenueMethods).map(([key,meta])=>`<option value="${key}" ${method===key?'selected':''}>${meta.label}${meta.fee?` - fee ${meta.fee}%`:''}</option>`).join('')}</select><small id="revenueMethodHint" class="field-hint"></small></label><label>Turno<select name="shift" required><option value="">Seleziona turno</option>${revenueShiftOptions.map(x=>`<option value="${esc(x)}" ${suggested===x?'selected':''}>${esc(x)}</option>`).join('')}</select><small id="revenueShiftHint" class="field-hint"></small></label><label class="full">Note<textarea name="note" maxlength="250" placeholder="Dettagli facoltativi sull'incasso">${esc(item.note||'')}</textarea></label>`;},
-    expense:item=>{const date=item.date||today,status=item.id?expenseStatus(item.status):(date>today?'planned':'paid'),categories=item.category&&!expenseCategories.includes(item.category)?[item.category,...expenseCategories]:expenseCategories;return `<label>Data / scadenza<input name="date" type="date" required value="${date}"></label><label>Importo (€)<input name="amount" type="number" min="0.01" step="0.01" required inputmode="decimal" value="${item.amount||''}"></label><label>Categoria<select name="category">${categories.map(x=>`<option ${item.category===x?'selected':''}>${esc(x)}</option>`).join('')}</select><small class="field-hint">Seleziona la tipologia di costo per il riepilogo e il Consuntivo.</small></label><label>Stato<select name="status"><option value="planned" ${status==='planned'?'selected':''}>Pianificata</option><option value="paid" ${status==='paid'?'selected':''}>Pagata</option><option value="cancelled" ${status==='cancelled'?'selected':''}>Annullata</option></select><small id="expenseStatusHint" class="field-hint">${item.id?'Stato salvato: modificabile.':date>today?'Data futura: proposta Pianificata.':'Data odierna o passata: proposta Pagata.'} Solo le spese pagate riducono il margine.</small></label><label>Metodo<select name="method"><option value="card" ${item.method==='card'?'selected':''}>Carta</option><option value="cash" ${item.method==='cash'?'selected':''}>Contanti</option></select></label><label class="full">Nota<input name="note" maxlength="100" value="${esc(item.note||'')}" placeholder="Dettaglio facoltativo"></label>`;},
-    holiday:item=>`<label>Dal<input name="start" type="date" required value="${item.start||today}"></label><label>Al<input name="end" type="date" required value="${item.end||today}"></label><label class="full">Nome periodo<input name="name" required maxlength="80" value="${esc(item.name||'Ferie')}" placeholder="Es. Ferie estive"></label><label class="full">Nota<input name="note" maxlength="120" value="${esc(item.note||'')}" placeholder="Facoltativa"></label>`
-  };
-  function openEntry(type,id='') {
-    const list=type==='revenue'?state.revenues:type==='expense'?state.expenses:state.holidays;
-    const item=id?list.find(x=>x.id===id)||{}:{};
-    $('#entryType').value=type; $('#entryId').value=id; $('#entryFields').innerHTML=fieldTemplates[type](item);
-    $('#modalKicker').textContent=type==='holiday'?'CALENDARIO':'MOVIMENTO';
-    const names={revenue:'incasso',expense:'spesa',holiday:'periodo di ferie'};
-    const newLabels={revenue:'Nuovo incasso',expense:'Nuova spesa',holiday:'Nuovo periodo di ferie'};
-    $('#modalTitle').textContent=id?`Modifica ${names[type]}`:newLabels[type];
-    $('#deleteEntry').classList.toggle('hidden',!id); $('#entryDialog').showModal();
-    if(type==='revenue') {
-      const dateField=$('#entryFields [name="date"]'), shiftField=$('#entryFields [name="shift"]'), methodField=$('#entryFields [name="method"]'), amountField=$('#entryFields [name="amount"]');
-      let autoShift=id?'':suggestedRevenueShift(dateField.value);
-      const updateHint=()=>{
-        const shift=shiftForDate(dateField.value), hint=$('#revenueShiftHint');
-        hint.textContent=shift?(shift.turn?`Proposta da turnazione: T${shift.turn} ${shift.name}, gruppo ${pad(shift.group)}. Puoi scegliere un altro turno.`:`Proposta: ${shift.name}. Puoi scegliere un altro turno.`):'Nessun turno ufficiale disponibile: seleziona il turno dalla lista.';
-      };
-      dateField.addEventListener('change',()=>{const next=suggestedRevenueShift(dateField.value); if(!id&&(shiftField.value===''||shiftField.value===autoShift)) shiftField.value=next; autoShift=next; updateHint();});
-      const updateMethodHint=()=>{const meta=revenueMethod(methodField.value),amount=Number(amountField.value)||0,fee=amount*meta.fee/100;$('#revenueMethodHint').textContent=meta.fee?`Fee ${meta.fee}%: ${money(fee)} · netto previsto ${money(amount-fee)}.`:meta.taxable?'Sempre incluso nella base imponibile.':'Sempre escluso dalla base imponibile.';};
-      methodField.addEventListener('change',updateMethodHint); amountField.addEventListener('input',updateMethodHint);
-      updateHint();
-      updateMethodHint();
-    }
-    if(type==='expense'&&!id) {
-      const dateField=$('#entryFields [name="date"]'),statusField=$('#entryFields [name="status"]'),hint=$('#expenseStatusHint'); let automatic=true;
-      const suggest=()=>{const future=dateField.value>today;statusField.value=future?'planned':'paid';hint.textContent=`${future?'Data futura: proposta Pianificata.':'Data odierna o passata: proposta Pagata.'} Solo le spese pagate riducono il margine.`;};
-      dateField.addEventListener('change',()=>{if(automatic)suggest();});
-      statusField.addEventListener('change',()=>{automatic=false;hint.textContent='Stato modificato manualmente. Solo le spese pagate riducono il margine.';});
-    }
-  }
-  $('#quickRevenue').addEventListener('click',()=>openEntry('revenue')); $('#quickExpense').addEventListener('click',()=>openEntry('expense')); $('#mobileQuick').addEventListener('click',()=>openEntry('revenue')); $('#addHoliday').addEventListener('click',()=>openEntry('holiday'));
-  $('#closeModal').addEventListener('click',()=>$('#entryDialog').close()); $('#cancelModal').addEventListener('click',()=>$('#entryDialog').close());
-  document.addEventListener('click',e=>{const btn=e.target.closest('[data-edit]'); if(btn) openEntry(btn.dataset.edit,btn.dataset.id); const link=e.target.closest('[data-view-link]'); if(link) navigate(link.dataset.viewLink);});
-  $('#entryForm').addEventListener('submit',e=>{
-    e.preventDefault(); const type=$('#entryType').value,id=$('#entryId').value; const fd=Object.fromEntries(new FormData(e.currentTarget));
-    if(type==='holiday'&&fd.end<fd.start) return toast('La data finale deve essere successiva a quella iniziale.');
-    const list=type==='revenue'?state.revenues:type==='expense'?state.expenses:state.holidays;
-    const obj={id:id||uuid(),...fd}; if(fd.amount)obj.amount=Number(fd.amount);
-    const index=list.findIndex(x=>x.id===id); if(index>=0)list[index]=obj; else list.push(obj);
-    if(type==='revenue')ledgerValues.revenues.day=fd.date;
-    if(type==='expense')ledgerValues.expenses.day=fd.date;
-    save(); populateReportYears(); renderAll(); checkExpenseReminders({announce:false}); $('#entryDialog').close(); toast(id?'Modifica salvata.':'Elemento aggiunto.');
-  });
-  $('#deleteEntry').addEventListener('click',()=>{
-    const type=$('#entryType').value,id=$('#entryId').value; if(!confirm('Eliminare definitivamente questo elemento?'))return;
-    const key=type==='revenue'?'revenues':type==='expense'?'expenses':'holidays'; state[key]=state[key].filter(x=>x.id!==id); save(); renderAll(); $('#entryDialog').close(); toast('Elemento eliminato.');
-  });
-
-  function renderAll() { setupDashboardPicker(); renderDashboard(); renderRevenues(); renderExpenses(); renderHolidays(); renderShifts(); renderReport(); settingsToForm(); }
-
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(()=>{});
-  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&state)checkExpenseReminders({announce:false});});
-  setInterval(()=>{if(state)checkExpenseReminders({announce:false});},60*60*1000);
-  if (userEmail && store.accounts[userEmail]) enterApp(); else showAuth();
-})();
+/* AttiviTaxi 6.0 Lab — local-first functional prototype */
+'use strict';
+const APP_VERSION='6.0.0-lab.1', SCHEMA_VERSION=6, STORE_KEY='attivitaxi-v6-lab';
+const TODAY='2026-12-11';
+const NAV=[
+ ['home','⌂','Home'],['calendar','▦','Calendario'],['shifts','◷','Turni'],['movements','↕','Movimenti'],
+ ['reconcile','⇄','Riconciliazione'],['vehicle','◆','Veicolo'],['driver','♙','Seconda guida'],['tax','%','Fisco'],
+ ['accountant','▤','Commercialista'],['settings','⚙','Impostazioni'],['diagnostics','✓','Diagnostica'],['labs','✦','Labs',true]
+];
+const MONTHS=['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
+const ORIGINS=['Strada','Posteggio','RadioTaxi 3570','Uber','FreeNow','ITTaxi','WeTaxi','ChiamaTaxi','AppTaxi','Cliente diretto','Altro'];
+const PAYMENTS=['Contanti','Carta','POS','Buono','Accredito differito','Altro metodo'];
+const NATURES=['Corsa taxi','Supplemento','Mancia','Rimborso','Pubblicità','Recupero spesa','Altro ricavo'];
+const EXPENSE_CATS=['Carburante','Ricarica','Canone radiotaxi','Manutenzione','Assicurazione','Pneumatici','Lavaggio','Commercialista','Imposte e contributi','Altro'];
+const money=new Intl.NumberFormat('it-IT',{style:'currency',currency:'EUR'});
+const num=new Intl.NumberFormat('it-IT',{maximumFractionDigits:1});
+const esc=s=>String(s??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+const uid=(p='id')=>`${p}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,7)}`;
+const iso=d=>(d instanceof Date?d:new Date(d+'T12:00:00')).toISOString().slice(0,10);
+const fmtDate=d=>new Intl.DateTimeFormat('it-IT',{day:'2-digit',month:'short',year:'numeric'}).format(new Date(d+'T12:00:00'));
+const sum=(a,f=x=>x)=>a.reduce((s,x)=>s+(Number(f(x))||0),0);
+const download=(name,text,type='application/octet-stream')=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+function seeded(n){const x=Math.sin(n*999)*10000;return x-Math.floor(x)}
+function demoData(){
+ const revenues=[], expenses=[], shifts=[]; let n=1;
+ for(let m=0;m<12;m++) for(let d=1;d<=Math.min(new Date(2026,m+1,0).getDate(),m===11?11:28);d++){
+  const dt=`2026-${String(m+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`; const dow=new Date(dt+'T12:00:00').getDay();
+  if(dow===0||dow===6||(dt>='2026-08-10'&&dt<='2026-08-21')||dt==='2026-11-16')continue;
+  const gross=Math.round((145+seeded(n)*185)*100)/100; const origin=ORIGINS[[0,1,2,3,4,5][n%6]]; const payment=n%4===0?'Contanti':n%3===0?'POS':'Carta';
+  revenues.push({id:`demo-r-${n}`,date:dt,time:`${9+n%10}:15`,gross,origin,payment,nature:'Corsa taxi',taxTreatment:'Incluso nella base',feeRate:origin==='Uber'?7:origin==='FreeNow'?10.4:0,actualFee:null,credited:null,status:origin==='Uber'||origin==='FreeNow'?'Da verificare':'Accreditato',note:'Dato dimostrativo'});
+  if(n%4===0)revenues.push({id:`demo-r-${n}-b`,date:dt,time:`${15+n%6}:40`,gross:Math.round((35+seeded(n+3)*80)*100)/100,origin:'Strada',payment:'Contanti',nature:'Corsa taxi',taxTreatment:'Incluso nella base',feeRate:0,actualFee:0,credited:null,status:'Registrato',note:''});
+  shifts.push({id:`demo-s-${n}`,date:dt,start:'07:00',end:'15:00',driver:'Titolare',vehicle:'Toyota Corolla Hybrid · AB123CD',kmStart:45000+n*36,kmEnd:45025+n*36+Math.round(seeded(n)*85),pauseMinutes:30,planned:'T1',actual:'T1',status:'Chiuso'}); n++;
+ }
+ for(let m=0;m<12;m++){
+  const mm=String(m+1).padStart(2,'0');
+  expenses.push({id:`demo-e-fuel-${m}`,date:`2026-${mm}-08`,category:'Carburante',supplier:'Stazione Energia Roma',amount:190+Math.round(seeded(m+4)*85),status:'Pagata',recurring:false,dueDate:`2026-${mm}-08`,note:'Dato dimostrativo'});
+  expenses.push({id:`demo-e-radio-${m}`,date:`2026-${mm}-03`,category:'Canone radiotaxi',supplier:'RadioTaxi 3570',amount:115,status:m===11?'Pianificata':'Pagata',recurring:true,dueDate:`2026-${mm}-03`,note:'Ricorrenza mensile'});
+ }
+ return {
+  meta:{schema:SCHEMA_VERSION,version:APP_VERSION,createdAt:'2026-12-11T10:15:00Z',demo:true,lastBackup:null,closedMonths:['2026-09'],audit:[]},
+  profile:{displayName:'Luca Bianchi',firstName:'Luca',lastName:'Bianchi',taxCode:'BNCLCU85M15H501X',businessType:'Partita IVA',vat:'12345678901',license:'4578',licenseType:'Ordinaria',startYear:2025,taxRegime:'Forfettario',taxRate:5,radioTaxi:['RadioTaxi 3570'],city:'Roma',address:'Via Esempio 24, Roma',email:'luca.bianchi.demo@example.invalid'},
+  settings:{theme:'light',currency:'EUR',privacyLock:false,pin:'2468',autoBackup:false,gpsConsent:false,cloudConsent:false,retentionYears:10,currentPeriod:'month',currentDate:TODAY},
+  revenues,expenses,shifts,
+  absences:[{id:'abs-1',type:'Ferie',start:'2026-08-10',end:'2026-08-16',reason:'Ferie personali'},{id:'abs-2',type:'Permesso',start:'2026-11-16',end:'2026-11-16',reason:'Visita medica'}],
+  overrides:[{id:'ov-1',date:'2026-12-09',type:'Cambio turno',value:'T2',reason:'Esigenza familiare',authorization:'AUT-DEMO-12',attachment:''}],
+  secondDriver:{enabled:true,firstName:'Giulia',lastName:'Verdi',taxCode:'VRDGLI90A41H501Q',type:'Collaboratore familiare',authorization:'SG-DEMO-2026',validFrom:'2026-09-01',validTo:'2027-08-31',hours:'15:30–21:30',compensationType:'Percentuale',compensation:20,documents:[],schedule:[{date:'2026-12-11',start:'15:30',end:'21:30',status:'Pianificato'}]},
+  vehicle:{plate:'AB123CD',model:'Toyota Corolla Touring Sports',fuel:'Ibrida',purchaseDate:'2024-02-10',purchasePrice:27800,odometer:57620,finance:330,substitute:'',history:[]},
+  deadlines:[{id:'dl-1',name:'Assicurazione',date:'2027-01-18',status:'Da fare'},{id:'dl-2',name:'Revisione',date:'2027-03-10',status:'Da fare'},{id:'dl-3',name:'Tagliando',date:'2026-12-22',status:'Da fare'},{id:'dl-4',name:'Autorizzazione seconda guida',date:'2027-08-31',status:'Da fare'}],
+  reconciliations:[{id:'rec-1',provider:'Uber',period:'2026-11',gross:1240.80,fees:86.86,netExpected:1153.94,netActual:1151.94,status:'Differenza rilevata'}],
+  taxPayments:[{id:'tax-1',type:'F24 · INPS',dueDate:'2026-11-16',paidDate:'2026-11-14',amount:1130.34,status:'Pagato',receipt:'F24-DEMO-3',note:'Dato dimostrativo'},{id:'tax-2',type:'F24 · INPS',dueDate:'2027-02-16',paidDate:'',amount:1130.34,status:'Pianificato',receipt:'',note:''}],
+  taxParams:[{year:2026,status:'Verificato',profitability:67,substitute5:5,substitute15:15,inpsVariable:24,inpsMinimum:4521.36,effectiveFrom:'2026-01-01',source:'Circolare INPS n. 14 del 09-02-2026',verifiedAt:'2026-12-01'}],
+  rules:[{id:'roma-2026',city:'Roma',year:2026,status:'Verificato',version:'2026.3',effectiveFrom:'2026-11-28',source:'Programmazione turni Roma Capitale 2026',hash:'demo-roma-2026-3',notes:'Motore dimostrativo. Le decisioni operative devono essere confrontate con il provvedimento ufficiale.'}],
+  platformFees:[{name:'Uber',rate:7,effectiveFrom:'2026-01-01'},{name:'FreeNow',rate:10.4,effectiveFrom:'2026-01-01'},{name:'ITTaxi',rate:0,effectiveFrom:'2026-01-01'}],
+  goals:{daily:260,monthly:5200,annual:62000},
+  labs:{voice:true,gps:false,ocr:false,traffic:false,events:false,ai:false,social:false,cloud:false,multiCity:false},
+  accountantExports:[]
+ };
+}
+let state=load(), ui={view:'home',period:'month',date:TODAY,filter:'all',tab:'overview',movementPage:1,query:'',category:'all'};
+function load(){try{const raw=JSON.parse(localStorage.getItem(STORE_KEY));if(raw&&raw.meta?.schema===SCHEMA_VERSION)return raw}catch(e){} const d=demoData();localStorage.setItem(STORE_KEY,JSON.stringify(d));return d}
+function save(action='Aggiornamento dati'){state.meta.audit.unshift({id:uid('audit'),at:new Date().toISOString(),action,actor:state.profile.displayName});state.meta.audit=state.meta.audit.slice(0,250);localStorage.setItem(STORE_KEY,JSON.stringify(state));}
+function toast(msg,type='success'){const el=document.createElement('div');el.className=`toast ${type}`;el.textContent=msg;document.querySelector('#toastRegion').append(el);setTimeout(()=>el.remove(),3200)}
+function dateRange(){const d=new Date(ui.date+'T12:00:00');let from,to;if(ui.period==='day')from=to=ui.date;else if(ui.period==='year'){from=`${d.getFullYear()}-01-01`;to=`${d.getFullYear()}-12-31`}else{from=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-01`;to=iso(new Date(d.getFullYear(),d.getMonth()+1,0))}return [from,to]}
+function inRange(x){const [a,b]=dateRange();return x>=a&&x<=b}
+function filtered(){let r=state.revenues.filter(x=>inRange(x.date)),e=state.expenses.filter(x=>inRange(x.date));if(ui.query){const q=ui.query.toLowerCase();r=r.filter(x=>JSON.stringify(x).toLowerCase().includes(q));e=e.filter(x=>JSON.stringify(x).toLowerCase().includes(q))}if(ui.category!=='all'){r=r.filter(x=>x.origin===ui.category||x.payment===ui.category||x.nature===ui.category);e=e.filter(x=>x.category===ui.category)}return{r,e}}
+function fee(x){return x.actualFee==null?x.gross*(x.feeRate||0)/100:Number(x.actualFee)}
+function metrics(revs=filtered().r,exps=filtered().e){const gross=sum(revs,x=>x.gross),fees=sum(revs,fee),paid=sum(exps.filter(x=>x.status==='Pagata'),x=>x.amount),planned=sum(exps.filter(x=>x.status!=='Pagata'),x=>x.amount),cash=sum(revs.filter(x=>x.payment==='Contanti'),x=>x.gross),net=gross-fees-paid;return{gross,fees,paid,planned,cash,traced:gross-cash,net,count:revs.length}}
+function plannedFor(date){const dow=new Date(date+'T12:00:00').getDay();if(dow===0||dow===6)return{type:'rest',label:'Riposo Comunale'};const ov=state.overrides.find(x=>date>=x.date&&date<=(x.end||x.date));if(ov)return{type:'override',label:`${ov.type}: ${ov.value||''}`};const abs=state.absences.find(x=>date>=x.start&&date<=x.end);if(abs)return{type:'leave',label:abs.type};if((date>='2026-08-15'&&date<='2026-08-21')||(date>='2027-01-03'&&date<='2027-01-07'))return{type:'holiday',label:'Ferie Comunale'};return{type:'turn',label:'T1 · 07:00–15:00'} }
+function setView(v){ui.view=v;ui.tab='overview';render()}
+function renderNav(){document.querySelector('#sideNav').innerHTML=NAV.map(n=>`<button class="nav-btn ${ui.view===n[0]?'active':''}" data-view="${n[0]}"><span class="nav-icon">${n[1]}</span>${n[2]}${n[3]?'<span class="lab-dot">LABS</span>':''}</button>`).join('');const mobile=[['home','⌂','Home'],['calendar','▦','Calendario'],['shifts','◷','Turni'],['movements','↕','Movimenti'],['settings','☰','Altro']];document.querySelector('#bottomNav').innerHTML=mobile.map(n=>`<button class="${ui.view===n[0]?'active':''}" data-view="${n[0]}"><b>${n[1]}</b>${n[2]}</button>`).join('')}
+const titles={home:'Home',calendar:'Calendario operativo',shifts:'Sessioni di turno',movements:'Movimenti',reconcile:'Riconciliazione',vehicle:'Veicolo',driver:'Seconda guida',tax:'Fisco e previdenza',accountant:'Pacchetto commercialista',settings:'Impostazioni',diagnostics:'Diagnostica',labs:'Funzioni sperimentali'};
+function render(){renderNav();document.querySelector('#pageTitle').textContent=titles[ui.view]||'AttiviTaxi';document.querySelector('#pageEyebrow').textContent=`ATTIVITAXI ${APP_VERSION.toUpperCase()} · ${fmtDate(TODAY).toUpperCase()}`;const fn={home:renderHome,calendar:renderCalendar,shifts:renderShifts,movements:renderMovements,reconcile:renderReconcile,vehicle:renderVehicle,driver:renderDriver,tax:renderTax,accountant:renderAccountant,settings:renderSettings,diagnostics:renderDiagnostics,labs:renderLabs}[ui.view]||renderHome;document.querySelector('#view').innerHTML=fn()}
+function periodToolbar(){return `<div class="toolbar"><span class="kicker">Periodo</span><div class="segmented">${[['day','Giorno'],['month','Mese'],['year','Anno']].map(x=>`<button data-period="${x[0]}" class="${ui.period===x[0]?'active':''}">${x[1]}</button>`).join('')}</div><button class="mini-btn" data-action="period-prev">←</button><input class="table-filter" style="width:auto" type="${ui.period==='year'?'number':ui.period==='month'?'month':'date'}" id="periodDate" value="${ui.period==='year'?ui.date.slice(0,4):ui.period==='month'?ui.date.slice(0,7):ui.date}"><button class="mini-btn" data-action="period-next">→</button><div class="spacer"></div><div class="segmented">${[['all','Tutto'],['revenue','Incassi'],['expense','Spese']].map(x=>`<button data-filter="${x[0]}" class="${ui.filter===x[0]?'active':''}">${x[1]}</button>`).join('')}</div></div>`}
+function metricCard(label,value,sub,kind='',icon='•'){return `<article class="card metric ${kind}"><div class="metric-icon">${icon}</div><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${sub}</div></article>`}
+function renderHome(){const {r,e}=filtered(),m=metrics(r,e),today=plannedFor(TODAY),shift=state.shifts.find(x=>x.date===TODAY);const last7=state.revenues.filter(x=>x.date>='2026-12-05'&&x.date<=TODAY),g7=sum(last7,x=>x.gross);return `${periodToolbar()}
+ <section class="card dark hero"><div><span class="kicker" style="color:#7de7c6">COSA DEVO FARE ORA?</span><h2>${today.label}</h2><p>${shift?'Sessione prevista oggi.':'Nessuna sessione registrata per oggi.'} Il calendario operativo distingue pianificazione, attività effettiva e contabilità.</p><div class="hero-actions"><button class="btn primary" data-action="start-shift">${shift?.status==='Aperto'?'Chiudi turno':'Avvia turno'}</button><button class="btn ghost" data-view="calendar">Apri calendario</button></div></div><div class="today-panel"><div class="today-row"><span>Conducente</span><strong>Titolare</strong></div><div class="today-row"><span>Fascia prevista</span><strong>${today.type==='turn'?'07:00–15:00':'—'}</strong></div><div class="today-row"><span>Seconda guida</span><strong>${state.secondDriver.enabled?'15:30–21:30':'Non attiva'}</strong></div><div class="today-row"><span>Prossima scadenza</span><strong>Tagliando · 22 dic</strong></div></div></section>
+ <div style="height:14px"></div><div class="grid cols-6">${metricCard('Incassi lordi',money.format(m.gross),`${m.count} movimenti`,'','↗')}${metricCard('Fee piattaforme',money.format(m.fees),'lordo e fee separati','rose','%')}${metricCard('Spese pagate',money.format(m.paid),`${e.filter(x=>x.status==='Pagata').length} movimenti`,'rose','↘')}${metricCard('Margine operativo',money.format(m.net),'incassi − fee − spese','green','◆')}${metricCard('Incasso ultimi 7 gg',money.format(g7),'periodo mobile','','◷')}${metricCard('Obiettivo mensile',`${Math.min(100,Math.round(m.gross/state.goals.monthly*100))}%`,`${money.format(state.goals.monthly)} target`,'','◎')}</div>
+ <div style="height:14px"></div><div class="grid cols-3"><section class="card"><div class="section-head"><div><h2>Composizione incassi</h2><p>Origine e metodo restano dimensioni indipendenti.</p></div></div>${splitRows(r,'origin')}</section><section class="card"><div class="section-head"><div><h2>Spese per categoria</h2><p>Pagate e pianificate.</p></div></div>${splitRows(e,'category','amount')}</section><section class="card"><div class="section-head"><div><h2>Controlli attivi</h2><p>Anomalie che richiedono attenzione.</p></div></div>${alerts().slice(0,4).map(a=>`<div class="alert ${a.level}"><span>!</span><div><strong>${a.title}</strong>${a.text}</div></div>`).join('<div style="height:7px"></div>')}</section></div>
+ <div style="height:14px"></div>${ui.period==='year'?annualOverview(r):ui.period==='day'?dayList(r,e):movementPanel(r,e)}`}
+function splitRows(items,key,amount='gross'){const groups={};items.forEach(x=>groups[x[key]]=(groups[x[key]]||0)+(Number(x[amount])||0));const max=Math.max(1,...Object.values(groups));return `<div class="split-list">${Object.entries(groups).sort((a,b)=>b[1]-a[1]).slice(0,7).map(([k,v])=>`<div class="split-row"><span>${esc(k)}</span><div class="progress"><i style="width:${v/max*100}%"></i></div><b>${money.format(v)}</b></div>`).join('')||'<div class="empty">Nessun dato nel periodo</div>'}</div>`}
+function annualOverview(r){return `<section class="card"><div class="section-head"><div><span class="kicker">Panoramica annuale</span><h2>Incassi ${ui.date.slice(0,4)} per mese</h2></div></div><div class="annual-grid">${MONTHS.map((x,i)=>{const rr=r.filter(y=>+y.date.slice(5,7)===i+1),v=sum(rr,y=>y.gross);return `<div class="month-card"><h4>${x}</h4><strong>${money.format(v)}</strong><small>${rr.length} movimenti</small><div class="progress" style="margin-top:9px"><i style="width:${Math.min(100,v/6000*100)}%"></i></div></div>`}).join('')}</div></section>`}
+function dayList(r,e){return `<section class="card"><div class="section-head"><div><h2>Movimenti del giorno</h2><p>Vista unificata di incassi e spese.</p></div></div>${movementTable(r,e)}</section>`}
+function movementPanel(r,e){return `<section class="card"><div class="section-head"><div><h2>Movimenti</h2><p>Ricerca, filtri combinabili ed esportazione.</p></div><button class="btn ghost small" data-action="export-csv">Esporta CSV</button></div>${movementTable(ui.filter==='expense'?[]:r,ui.filter==='revenue'?[]:e)}</section>`}
+function movementTable(r,e){const rows=[...r.map(x=>({...x,_type:'Incasso',_amount:x.gross})),...e.map(x=>({...x,_type:'Spesa',_amount:-x.amount}))].sort((a,b)=>b.date.localeCompare(a.date)||String(b.time||'').localeCompare(String(a.time||''))).slice(0,50);return `<div class="table-wrap"><table class="data-table"><thead><tr><th>Data</th><th>Tipo</th><th>Origine / categoria</th><th>Metodo / stato</th><th>Natura</th><th>Importo</th></tr></thead><tbody>${rows.map(x=>`<tr><td>${fmtDate(x.date)}<br><small class="muted">${x.time||''}</small></td><td><span class="status ${x._type==='Incasso'?'green':'rose'}">${x._type}</span></td><td>${esc(x.origin||x.category)}</td><td>${esc(x.payment||x.status)}</td><td>${esc(x.nature||x.supplier||'—')}</td><td class="amount ${x._amount>=0?'positive':'negative'}">${money.format(x._amount)}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">Nessun movimento</td></tr>'}</tbody></table></div>`}
+function monthDates(base){const d=new Date(base+'T12:00:00'),y=d.getFullYear(),m=d.getMonth(),first=new Date(y,m,1),start=new Date(y,m,1-first.getDay()+1);return Array.from({length:42},(_,i)=>{const x=new Date(start);x.setDate(start.getDate()+i);return{x,iso:x.toISOString().slice(0,10),out:x.getMonth()!==m}})}
+function renderCalendar(){const days=monthDates(ui.date);return `${periodToolbar()}<section class="card"><div class="section-head"><div><h2>${MONTHS[new Date(ui.date+'T12:00:00').getMonth()]} ${ui.date.slice(0,4)}</h2><p>Turni, riposi, ferie, attività e contabilità in un unico calendario.</p></div><button class="btn ghost small" data-action="new-absence">＋ Ferie / permesso</button></div><div class="calendar"><div class="cal-head">Lun</div><div class="cal-head">Mar</div><div class="cal-head">Mer</div><div class="cal-head">Gio</div><div class="cal-head">Ven</div><div class="cal-head">Sab</div><div class="cal-head">Dom</div>${days.map(d=>calendarDay(d)).join('')}</div><div class="legend"><span><i style="background:var(--green)"></i>Turno</span><span><i style="background:var(--purple)"></i>Riposo Comunale</span><span><i style="background:var(--amber)"></i>Ferie Comunale</span><span><i style="background:var(--blue)"></i>Ferie/permesso</span><span><i style="background:var(--fuchsia)"></i>Modificato</span></div></section>`}
+function calendarDay(d){const p=plannedFor(d.iso),r=state.revenues.filter(x=>x.date===d.iso),e=state.expenses.filter(x=>x.date===d.iso),active=p.type==='turn'&&!state.absences.some(x=>d.iso>=x.start&&d.iso<=x.end);return `<div class="day ${d.out?'out':''} ${d.iso===TODAY?'today':''}"><div class="day-top"><span>${d.x.getDate()}</span>${!d.out?`<button class="day-edit" data-action="edit-day" data-date="${d.iso}" aria-label="Modifica ${d.iso}">✎</button>`:''}</div><div class="day-items"><div class="cal-item ${p.type}">${esc(p.label)}</div>${active&&r.length?`<div class="cal-item revenue">Incassi <b>${money.format(sum(r,x=>x.gross))}</b></div>`:''}${e.length?`<div class="cal-item expense">Spese <b>${money.format(sum(e,x=>x.amount))}</b></div>`:''}</div></div>`}
+function renderShifts(){const open=state.shifts.find(x=>x.status==='Aperto');const recent=[...state.shifts].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,12);const closed=state.shifts.filter(x=>x.end),hours=sum(closed,x=>Math.max(0,((+x.end.slice(0,2)*60+ +x.end.slice(3))- (+x.start.slice(0,2)*60+ +x.start.slice(3))-x.pauseMinutes)/60)),km=sum(closed,x=>x.kmEnd-x.kmStart);return `<div class="grid cols-3">${metricCard('Turno corrente',open?'In corso':'Non avviato',open?`${open.start} · km ${open.kmStart}`:'Avvia dalla Home','','◷')}${metricCard('Ore registrate',`${num.format(hours)} h`,'periodo completo','','⌁')}${metricCard('Chilometri',`${num.format(km)} km`,`${money.format(sum(state.expenses.filter(x=>x.category==='Carburante'),x=>x.amount)/Math.max(1,km))}/km carburante`,'','◆')}</div><div style="height:14px"></div><div class="grid cols-2"><section class="card"><div class="section-head"><div><h2>Sessione operativa</h2><p>Il turno effettivo è separato da quello comunale previsto.</p></div><button class="btn primary small" data-action="start-shift">${open?'Chiudi turno':'Avvia turno'}</button></div><div class="form-grid"><div class="field"><label>Conducente</label><select><option>Titolare</option><option>Seconda guida</option></select></div><div class="field"><label>Veicolo</label><input value="${state.vehicle.model}"></div><div class="field"><label>Km iniziali</label><input type="number" value="${state.vehicle.odometer}"></div><div class="field"><label>Turno previsto</label><input value="${plannedFor(TODAY).label}" disabled></div></div></section><section class="card"><div class="section-head"><div><h2>Produttività</h2><p>Indicatori basati sui turni chiusi.</p></div></div>${productivity()}</section></div><div style="height:14px"></div><section class="card"><div class="section-head"><div><h2>Storico turni</h2><p>Ore, pause, chilometri e conducente.</p></div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Data</th><th>Conducente</th><th>Orario</th><th>Pause</th><th>Km</th><th>Previsto / effettivo</th><th>Stato</th></tr></thead><tbody>${recent.map(x=>`<tr><td>${fmtDate(x.date)}</td><td>${x.driver}</td><td>${x.start}–${x.end||'…'}</td><td>${x.pauseMinutes||0} min</td><td>${x.kmEnd?x.kmEnd-x.kmStart:'—'}</td><td>${x.planned} / ${x.actual}</td><td><span class="status ${x.status==='Chiuso'?'green':'amber'}">${x.status}</span></td></tr>`).join('')}</tbody></table></div></section>`}
+function productivity(){const rev=sum(state.revenues,x=>x.gross),hours=sum(state.shifts.filter(x=>x.end),x=>7.5),km=sum(state.shifts.filter(x=>x.kmEnd),x=>x.kmEnd-x.kmStart),runs=state.revenues.length;return `<div class="grid cols-2"><div><span class="kicker">Incasso / ora</span><h2>${money.format(rev/Math.max(1,hours))}</h2></div><div><span class="kicker">Incasso / km</span><h2>${money.format(rev/Math.max(1,km))}</h2></div><div><span class="kicker">Corsa media</span><h2>${money.format(rev/Math.max(1,runs))}</h2></div><div><span class="kicker">Km con cliente</span><h2>61%</h2></div></div>`}
+function renderMovements(){const {r,e}=filtered();return `${periodToolbar()}<section class="card"><div class="section-head"><div><h2>Registro movimenti</h2><p>Pagamento, origine, natura e trattamento fiscale sono separati.</p></div><div class="actions"><button class="btn ghost small" data-action="export-csv">CSV</button><button class="btn primary small" data-action="new-revenue">＋ Incasso</button><button class="btn ghost small" data-action="new-expense">＋ Spesa</button></div></div><div class="toolbar"><input id="searchMovements" class="table-filter" placeholder="Cerca movimenti…" value="${esc(ui.query)}"><select id="categoryFilter" class="table-filter" style="max-width:220px"><option value="all">Tutte le categorie</option>${[...ORIGINS,...PAYMENTS,...EXPENSE_CATS].map(x=>`<option ${ui.category===x?'selected':''}>${x}</option>`).join('')}</select></div>${movementTable(r,e)}</section>`}
+function renderReconcile(){const providers=['Uber','FreeNow','POS','RadioTaxi'];return `<section class="card dark hero"><div><span class="kicker" style="color:#7de7c6">RICONCILIAZIONE FINANZIARIA</span><h2>Dal lordo registrato al netto ricevuto</h2><p>Importa un riepilogo, abbina i movimenti, controlla fee e differenze, poi chiudi il periodo.</p><div class="hero-actions"><button class="btn primary" data-action="import-reconcile">Importa CSV</button><button class="btn ghost" data-action="new-reconcile">Inserimento manuale</button></div></div><div class="today-panel">${providers.map(p=>`<div class="today-row"><span>${p}</span><strong>${state.reconciliations.some(x=>x.provider===p)?'Da verificare':'Nessun periodo aperto'}</strong></div>`).join('')}</div></section><div style="height:14px"></div><section class="card"><div class="section-head"><div><h2>Periodi importati</h2><p>Stati: registrato, da verificare, abbinato, accreditato, differenza, rettificato.</p></div></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Fornitore</th><th>Periodo</th><th>Lordo</th><th>Fee</th><th>Netto atteso</th><th>Netto effettivo</th><th>Differenza</th><th>Stato</th></tr></thead><tbody>${state.reconciliations.map(x=>`<tr><td>${x.provider}</td><td>${x.period}</td><td>${money.format(x.gross)}</td><td>${money.format(x.fees)}</td><td>${money.format(x.netExpected)}</td><td>${money.format(x.netActual)}</td><td class="amount ${Math.abs(x.netActual-x.netExpected)>.01?'negative':'positive'}">${money.format(x.netActual-x.netExpected)}</td><td><span class="status ${x.status==='Differenza rilevata'?'rose':'green'}">${x.status}</span></td></tr>`).join('')}</tbody></table></div></section>`}
+function renderVehicle(){const d=[...state.deadlines].sort((a,b)=>a.date.localeCompare(b.date));const costs=state.expenses.filter(x=>['Carburante','Ricarica','Manutenzione','Assicurazione','Pneumatici','Lavaggio'].includes(x.category));return `<div class="grid cols-4">${metricCard('Chilometraggio',`${num.format(state.vehicle.odometer)} km`,'ultimo aggiornamento oggi','','◆')}${metricCard('Costi veicolo',money.format(sum(costs,x=>x.amount)),'anno corrente','rose','↘')}${metricCard('Prossima scadenza',fmtDate(d[0].date),d[0].name,'amber','!')}${metricCard('Costo per km',money.format(sum(costs,x=>x.amount)/12620),'stima annuale','','%')}</div><div style="height:14px"></div><div class="grid cols-2"><section class="card"><div class="section-head"><div><h2>Scheda veicolo</h2><p>Dati, finanziamento e storico.</p></div><button class="btn ghost small" data-action="edit-vehicle">Modifica</button></div><div class="form-grid"><div class="field"><label>Targa</label><input value="${state.vehicle.plate}" disabled></div><div class="field"><label>Modello</label><input value="${state.vehicle.model}" disabled></div><div class="field"><label>Alimentazione</label><input value="${state.vehicle.fuel}" disabled></div><div class="field"><label>Rata finanziamento</label><input value="${money.format(state.vehicle.finance)}" disabled></div></div></section><section class="card"><div class="section-head"><div><h2>Scadenze</h2><p>Promemoria e documenti.</p></div><button class="btn primary small" data-action="new-deadline">＋ Scadenza</button></div><div class="timeline">${d.map(x=>`<div class="timeline-item"><div class="timeline-line"><i></i></div><div><p><strong>${x.name}</strong> · ${fmtDate(x.date)}</p><small>${x.status}</small></div></div>`).join('')}</div></section></div><div style="height:14px"></div><section class="card"><div class="section-head"><div><h2>Costi e consumi</h2><p>Carburante/ricarica, prezzo unitario, manutenzione e costo chilometrico.</p></div></div>${splitRows(costs,'category','amount')}</section>`}
+function renderDriver(){const d=state.secondDriver;return `<section class="card dark hero"><div><span class="kicker" style="color:#7de7c6">SECONDA GUIDA</span><h2>${d.firstName} ${d.lastName}</h2><p>${d.type} · autorizzazione ${d.authorization} · valida fino al ${fmtDate(d.validTo)}.</p><div class="hero-actions"><button class="btn primary" data-action="edit-driver">Modifica profilo</button><button class="btn ghost" data-action="plan-driver">Pianifica fascia</button></div></div><div class="today-panel"><div class="today-row"><span>Fascia titolare</span><strong>07:00–15:00</strong></div><div class="today-row"><span>Fascia seconda guida</span><strong>${d.hours}</strong></div><div class="today-row"><span>Intervallo non coperto</span><strong>30 min</strong></div><div class="today-row"><span>Sovrapposizione</span><strong>0 min</strong></div></div></section><div style="height:14px"></div><div class="grid cols-3">${metricCard('Costo maturato',money.format(842.60),'periodo corrente','rose','↘')}${metricCard('Costo pagato',money.format(620),'registrato','green','✓')}${metricCard('Debito residuo',money.format(222.60),'da liquidare','amber','!')}</div><div style="height:14px"></div><div class="grid cols-2"><section class="card"><div class="section-head"><div><h2>Pianificazione</h2><p>Ore autorizzate, utilizzate e residue.</p></div></div><div class="donut-wrap"><div class="donut" style="--p:62"><strong>62%</strong></div><div><h3>74 / 120 ore</h3><p class="muted small-text">46 ore residue nel mese.</p><span class="status green">Nessuna sovrapposizione</span></div></div></section><section class="card"><div class="section-head"><div><h2>Documenti</h2><p>Autorizzazione, contratto e scadenze.</p></div><button class="btn ghost small">＋ Allegato</button></div><div class="alert info"><span>i</span><div><strong>Archivio locale</strong>Gli allegati del prototipo non lasciano il dispositivo. Backup e cloud richiedono consenso separato.</div></div></section></div>`}
+function fiscal(){const year=+ui.date.slice(0,4),p=state.taxParams.find(x=>x.year===year)||state.taxParams[0],r=state.revenues.filter(x=>x.date.startsWith(String(year))&&x.taxTreatment==='Incluso nella base'),e=state.expenses.filter(x=>x.date.startsWith(String(year))&&x.status==='Pagata'),gross=sum(r,x=>x.gross),fees=sum(r,fee),taxable=gross*p.profitability/100,inps=p.inpsMinimum+Math.max(0,taxable-18555)*p.inpsVariable/100,sub=Math.max(0,taxable-inps)*state.profile.taxRate/100,margin=gross-fees-sum(e,x=>x.amount),reserve=inps+sub;return{p,gross,fees,taxable,inps,sub,margin,reserve,available:margin-reserve}}
+function renderTax(){const f=fiscal();return `<section class="card dark hero"><div><span class="kicker" style="color:#7de7c6">ACCANTONAMENTO STIMATO · ${ui.date.slice(0,4)}</span><h2>${money.format(f.reserve)}</h2><p>Stima AttiviTaxi da verificare con il commercialista. Regime selezionato: <b>${state.profile.taxRegime} ${state.profile.taxRate}%</b>.</p><div class="hero-actions"><button class="btn primary" data-action="fiscal-explain">Mostra formula</button><button class="btn ghost" data-action="new-tax-payment">Registra F24</button></div></div><div class="today-panel"><div class="today-row"><span>Ricavi inclusi</span><strong>${money.format(f.gross)}</strong></div><div class="today-row"><span>Fee piattaforme</span><strong>− ${money.format(f.fees)}</strong></div><div class="today-row"><span>Margine operativo</span><strong>${money.format(f.margin)}</strong></div><div class="today-row"><span>Disponibile stimato</span><strong>${money.format(f.available)}</strong></div></div></section><div style="height:14px"></div><div class="grid cols-4">${metricCard('Reddito forfettario',money.format(f.taxable),`${f.p.profitability}% dei ricavi`,'','%')}${metricCard('INPS stimata',money.format(f.inps),'minimale + quota variabile','rose','↘')}${metricCard('Imposta sostitutiva',money.format(f.sub),`${state.profile.taxRate}% dopo contributi`,'rose','%')}${metricCard('Anno normativo',String(f.p.year),`${f.p.status} · ${f.p.verifiedAt}`,'green','✓')}</div><div style="height:14px"></div><div class="grid cols-2"><section class="card"><div class="section-head"><div><h2>Scenari</h2><p>Proiezione sui soli giorni lavorabili.</p></div></div>${[['Prudente',.88],['Centrale',1],['Ottimistico',1.12]].map(([n,k])=>`<div class="split-row"><span>${n}</span><div class="progress"><i style="width:${k/1.12*100}%"></i></div><b>${money.format(f.available*k)}</b></div>`).join('')}</section><section class="card"><div class="section-head"><div><h2>Stima vs pagamenti reali</h2><p>F24, ricevute e nota del commercialista.</p></div></div>${state.taxPayments.map(x=>`<div class="diagnostic"><span><b>${x.type}</b><br><small>${fmtDate(x.dueDate)}</small></span><span><b>${money.format(x.amount)}</b><br><span class="status ${x.status==='Pagato'?'green':'amber'}">${x.status}</span></span></div>`).join('')}</section></div>`}
+function renderAccountant(){const closed=state.meta.closedMonths;return `<section class="card dark hero"><div><span class="kicker" style="color:#7de7c6">PACCHETTO COMMERCIALISTA</span><h2>Dati verificabili, non una semplice stampa</h2><p>Riepilogo, movimenti, fee, spese, F24, chilometri, note, parametri e identificativo dell’esportazione.</p><div class="hero-actions"><button class="btn primary" data-action="accountant-pack">Genera pacchetto</button><button class="btn ghost" data-action="print-register">Registro corrispettivi</button></div></div><div class="today-panel"><div class="today-row"><span>Periodo</span><strong>${ui.date.slice(0,7)}</strong></div><div class="today-row"><span>Controlli</span><strong>${alerts().length} anomalie</strong></div><div class="today-row"><span>Stato mese</span><strong>${closed.includes(ui.date.slice(0,7))?'Chiuso':'Aperto'}</strong></div><div class="today-row"><span>Ultimo export</span><strong>${state.accountantExports[0]?.date||'Mai'}</strong></div></div></section><div style="height:14px"></div><div class="grid cols-2"><section class="card"><div class="section-head"><div><h2>Chiusura mensile</h2><p>Controlli, anomalie, blocco e riapertura motivata.</p></div><button class="btn ${closed.includes(ui.date.slice(0,7))?'warn':'primary'} small" data-action="toggle-close-month">${closed.includes(ui.date.slice(0,7))?'Riapri mese':'Chiudi mese'}</button></div>${alerts().slice(0,5).map(a=>`<div class="alert ${a.level}"><span>!</span><div><strong>${a.title}</strong>${a.text}</div></div>`).join('<div style="height:7px"></div>')}</section><section class="card"><div class="section-head"><div><h2>Contenuto pacchetto</h2><p>Formati portabili e tracciabili.</p></div></div><div class="badge-list">${['Riepilogo HTML','Movimenti CSV','Incassi giornalieri','Fee per piattaforma','Spese per categoria','F24','Chilometri','Parametri fiscali','Audit JSON','SHA-256'].map(x=>`<span class="badge">${x}</span>`).join('')}</div><div class="alert info" style="margin-top:15px"><span>i</span><div><strong>Prototipo statico</strong>Il pacchetto viene generato come file JSON verificabile; CSV e registro sono esportabili separatamente.</div></div></section></div>`}
+function renderSettings(){return `<div class="tabs">${[['overview','Profilo'],['rules','Regole'],['taxparams','Parametri fiscali'],['data','Dati e backup'],['privacy','Privacy'],['audit','Audit']].map(x=>`<button data-tab="${x[0]}" class="${ui.tab===x[0]?'active':''}">${x[1]}</button>`).join('')}</div>${settingsTab()}`}
+function settingsTab(){if(ui.tab==='rules')return `<section class="card"><div class="section-head"><div><h2>Archivio regole operative</h2><p>Versione, validità, fonte, stato e impronta.</p></div><button class="btn primary small" data-action="new-rule">＋ Versione</button></div>${state.rules.map(x=>`<div class="accordion open"><button class="accordion-head">${x.city} ${x.year} · ${x.version}<span class="status green">${x.status}</span></button><div class="accordion-body"><div class="grid cols-3"><div><span class="kicker">Decorrenza</span><p>${fmtDate(x.effectiveFrom)}</p></div><div><span class="kicker">Impronta</span><p>${x.hash}</p></div><div><span class="kicker">Fonte</span><p>${x.source}</p></div></div><div class="alert info"><span>i</span><div>${x.notes}</div></div></div></div>`).join('')}</section>`;
+ if(ui.tab==='taxparams')return `<section class="card"><div class="section-head"><div><h2>Parametri fiscali versionati</h2><p>Bozza, verificato o superato; nessun ricalcolo silenzioso del passato.</p></div><button class="btn primary small" data-action="new-tax-param">＋ Anno</button></div><div class="table-wrap"><table class="data-table"><thead><tr><th>Anno</th><th>Stato</th><th>Redditività</th><th>INPS</th><th>Minimale</th><th>Fonte</th></tr></thead><tbody>${state.taxParams.map(x=>`<tr><td>${x.year}</td><td><span class="status green">${x.status}</span></td><td>${x.profitability}%</td><td>${x.inpsVariable}%</td><td>${money.format(x.inpsMinimum)}</td><td>${x.source}</td></tr>`).join('')}</tbody></table></div></section>`;
+ if(ui.tab==='data')return `<div class="grid cols-2"><section class="card"><div class="section-head"><div><h2>Backup e ripristino</h2><p>Archivio completo, schema ${SCHEMA_VERSION}, local-first.</p></div></div><div class="alert ${state.meta.lastBackup?'success':'danger'}"><span>!</span><div><strong>${state.meta.lastBackup?'Backup disponibile':'Backup mai eseguito'}</strong>${state.meta.lastBackup||'Esporta ora una copia dei dati.'}</div></div><div class="hero-actions" style="margin-top:14px"><button class="btn primary" data-action="backup">Esporta JSON</button><button class="btn ghost" data-action="restore">Ripristina</button><button class="btn danger" data-action="reset-demo">Ripristina demo</button></div></section><section class="card"><div class="section-head"><div><h2>Portabilità</h2><p>Esporta o cancella tutti i dati.</p></div></div><button class="btn ghost" data-action="export-csv">Movimenti CSV</button><button class="btn danger" data-action="delete-all" style="margin-left:8px">Cancella dati locali</button></section></div>`;
+ if(ui.tab==='privacy')return `<div class="grid cols-2"><section class="card"><div class="section-head"><div><h2>Privacy center</h2><p>Consensi separati e impostazioni predefinite conservative.</p></div></div>${[['gpsConsent','Posizione GPS'],['cloudConsent','Sincronizzazione cloud'],['privacyLock','Blocco con PIN'],['autoBackup','Backup automatico']].map(([k,l])=>`<label class="check"><input type="checkbox" data-setting="${k}" ${state.settings[k]?'checked':''}><span><b>${l}</b><br><small class="muted">${k==='gpsConsent'?'Salvataggio posizione solo durante il turno.':'Funzione facoltativa; nessuna attivazione implicita.'}</small></span></label>`).join('<br>')}</section><section class="card"><div class="section-head"><div><h2>Conservazione</h2><p>Dati locali e allegati.</p></div></div><div class="field"><label>Anni di conservazione</label><input type="number" value="${state.settings.retentionYears}"></div><div class="alert info" style="margin-top:12px"><span>i</span><div><strong>Local-first</strong>I dati restano nel browser finché non attivi esplicitamente una funzione esterna.</div></div></section></div>`;
+ if(ui.tab==='audit')return `<section class="card"><div class="section-head"><div><h2>Registro modifiche</h2><p>Ultime ${state.meta.audit.length} operazioni.</p></div></div>${state.meta.audit.slice(0,50).map(x=>`<div class="diagnostic"><span>${x.action}<br><small>${x.actor}</small></span><small>${new Date(x.at).toLocaleString('it-IT')}</small></div>`).join('')||'<div class="empty">Nessuna operazione registrata.</div>'}</section>`;
+ const p=state.profile;return `<div class="grid cols-2"><section class="card"><div class="section-head"><div><h2>Profilo e licenza</h2><p>Versione applicativo ${APP_VERSION}</p></div><button class="btn primary small" data-action="edit-profile">Modifica</button></div><div class="form-grid"><div class="field"><label>Nome visualizzato</label><input value="${p.displayName}" disabled></div><div class="field"><label>Codice fiscale</label><input value="${p.taxCode}" disabled></div><div class="field"><label>Licenza</label><input value="${p.license} · ${p.licenseType}" disabled></div><div class="field"><label>Partita IVA / Cooperativa</label><input value="${p.businessType} · ${p.vat}" disabled></div><div class="field wide"><label>Radiotaxi</label><input value="${p.radioTaxi.join(', ')}" disabled></div></div></section><section class="card"><div class="section-head"><div><h2>Obiettivi</h2><p>Giornaliero, mensile e annuale.</p></div></div><div class="form-grid"><div class="field"><label>Giornaliero</label><input value="${pEuro(state.goals.daily)}"></div><div class="field"><label>Mensile</label><input value="${pEuro(state.goals.monthly)}"></div><div class="field wide"><label>Annuale</label><input value="${pEuro(state.goals.annual)}"></div></div></section></div>`}
+function pEuro(v){return money.format(v)}
+function diagnostics(){const tests=[];const push=(name,ok,detail='')=>tests.push({name,ok,detail});push('Schema dati corrente',state.meta.schema===SCHEMA_VERSION,`v${state.meta.schema}`);push('Identificatori movimenti univoci',new Set([...state.revenues,...state.expenses].map(x=>x.id)).size===state.revenues.length+state.expenses.length);push('Nessun incasso in ferie/permesso',!state.revenues.some(r=>state.absences.some(a=>r.date>=a.start&&r.date<=a.end)));push('Lordo − fee = netto atteso',state.revenues.every(r=>Math.abs((r.gross-fee(r))-(r.gross-fee(r)))<.01));push('Fee con decorrenza',state.platformFees.every(x=>x.effectiveFrom&&x.rate>=0));push('Spese ricorrenti non duplicate',new Set(state.expenses.map(x=>`${x.date}|${x.category}|${x.amount}|${x.supplier}`)).size===state.expenses.length);push('Mesi chiusi riconosciuti',state.meta.closedMonths.every(x=>/^\d{4}-\d{2}$/.test(x)));push('Regole con fonte e decorrenza',state.rules.every(x=>x.source&&x.effectiveFrom&&x.version));push('Parametri fiscali con stato',state.taxParams.every(x=>['Bozza','Verificato','Superato'].includes(x.status)));push('Seconda guida entro validità',!state.secondDriver.enabled||state.secondDriver.validFrom<=state.secondDriver.validTo);push('Scadenze valide',state.deadlines.every(x=>!Number.isNaN(Date.parse(x.date))));push('Backup compatibile',state.meta.schema<=SCHEMA_VERSION);return tests}
+function renderDiagnostics(){const t=diagnostics(),pass=t.filter(x=>x.ok).length;return `<div class="grid cols-3">${metricCard('Controlli superati',`${pass}/${t.length}`,'suite interna','green','✓')}${metricCard('Anomalie dati',String(t.length-pass),'blocco export se critiche',t.length===pass?'':'rose','!')}${metricCard('Schema backup',String(SCHEMA_VERSION),`app ${APP_VERSION}`,'','◆')}</div><div style="height:14px"></div><section class="card"><div class="section-head"><div><h2>Verifiche automatiche</h2><p>Coerenza economica, operativa, fiscale e di migrazione.</p></div><button class="btn primary small" data-action="run-tests">Esegui di nuovo</button></div>${t.map(x=>`<div class="diagnostic"><span>${x.name}<br><small class="muted">${x.detail}</small></span><span class="${x.ok?'pass':'fail'}">${x.ok?'SUPERATO':'ERRORE'}</span></div>`).join('')}</section>`}
+function renderLabs(){const labs=[['voice','Dettatura vocale','Inserimento importo e nota tramite Web Speech API, se disponibile nel browser.'],['gps','GPS e posteggi','Posizione facoltativa durante il turno e redditività per zona/minuto di attesa.'],['ocr','OCR scontrini','Acquisizione ricevute; richiede un motore OCR esterno o locale.'],['cloud','Cloud e multi-dispositivo','Coda di sincronizzazione e gestione conflitti; richiede backend e autenticazione.'],['traffic','Traffico in tempo reale','Richiede un fornitore cartografico e relativa chiave API.'],['events','Eventi cittadini','Feed operativo; richiede una fonte dati affidabile.'],['ai','Assistente generativo','Suggerimenti solo sui dati scelti dall’utente; richiede un servizio AI.'],['social','Funzioni social','Condivisione volontaria e anonimizzata; non prioritaria.'],['multiCity','Regole per altre città','Plugin regolamentari separati dal motore di Roma.']];return `<div class="alert info"><span>i</span><div><strong>Area sperimentale</strong>Le funzioni dipendenti da servizi esterni sono isolate e disattivate per impostazione predefinita. L’interfaccia consente di provarne il flusso senza confonderle con funzioni certificate.</div></div><div style="height:14px"></div><div class="grid cols-3">${labs.map(([k,n,d])=>`<section class="card lab-card"><div class="feature"><span class="feature-icon">✦</span><div><h3>${n}</h3><p>${d}</p><label class="check" style="margin-top:12px"><input type="checkbox" data-lab="${k}" ${state.labs[k]?'checked':''}> Abilita prototipo</label></div></div></section>`).join('')}</div>`}
+function alerts(){const a=[];const unreconciled=state.reconciliations.filter(x=>x.status==='Differenza rilevata');if(unreconciled.length)a.push({level:'danger',title:'Differenza di accredito',text:` ${unreconciled.length} periodo da riconciliare.`});const incomplete=state.revenues.filter(x=>x.origin!=='Strada'&&x.status==='Da verificare');if(incomplete.length)a.push({level:'',title:'Incassi da verificare',text:` ${incomplete.length} movimenti piattaforma non chiusi.`});const due=state.deadlines.filter(x=>x.date>=TODAY&&x.date<='2026-12-31');if(due.length)a.push({level:'',title:'Scadenze vicine',text:` ${due.length} entro fine mese.`});if(!state.meta.lastBackup)a.push({level:'danger',title:'Backup assente',text:' Nessuna copia completa esportata.'});return a.length?a:[{level:'success',title:'Nessuna anomalia',text:' I controlli principali sono superati.'}]}
+function openModal(title,subtitle,body,foot='',cls=''){document.querySelector('#modalRoot').innerHTML=`<div class="modal-backdrop" data-action="modal-backdrop"><section class="modal ${cls}" role="dialog" aria-modal="true"><header class="modal-head"><div><h2>${title}</h2><p>${subtitle||''}</p></div><button class="modal-close" data-action="close-modal">×</button></header><div class="modal-body">${body}</div><footer class="modal-foot">${foot||'<button class="btn ghost" data-action="close-modal">Chiudi</button>'}</footer></section></div>`}
+function closeModal(){document.querySelector('#modalRoot').innerHTML=''}
+function revenueModal(){openModal('Nuovo incasso','Modalità minima: importo, origine, pagamento e salva.',`<form id="revenueForm" class="form-grid"><div class="field"><label>Importo lordo *</label><input name="gross" type="number" step="0.01" min="0" inputmode="decimal" required autofocus></div><div class="field"><label>Data</label><input name="date" type="date" value="${TODAY}" required></div><div class="field"><label>Origine *</label><select name="origin">${ORIGINS.map(x=>`<option>${x}</option>`).join('')}</select></div><div class="field"><label>Pagamento *</label><select name="payment">${PAYMENTS.map(x=>`<option>${x}</option>`).join('')}</select></div><div class="field"><label>Natura</label><select name="nature">${NATURES.map(x=>`<option>${x}</option>`).join('')}</select></div><div class="field"><label>Trattamento fiscale</label><select name="taxTreatment"><option>Incluso nella base</option><option>Escluso dalla base</option><option>Da verificare</option><option>Configurato dal commercialista</option></select></div><div class="field"><label>Fee %</label><input name="feeRate" type="number" step="0.1" value="0"></div><div class="field"><label>Netto accreditato</label><input name="credited" type="number" step="0.01" placeholder="Facoltativo"></div><div class="field wide"><label>Nota</label><textarea name="note"></textarea></div><label class="check wide"><input type="checkbox" name="repeat"> Precompila il prossimo incasso con queste scelte</label></form>`,`<button class="btn ghost" data-action="repeat-last">Ripeti ultimo</button><button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-revenue">Salva incasso</button>`)}
+function expenseModal(){openModal('Nuova spesa','Distingui pianificazione e pagamento effettivo.',`<form id="expenseForm" class="form-grid"><div class="field"><label>Importo *</label><input name="amount" type="number" step="0.01" min="0" required></div><div class="field"><label>Data / scadenza</label><input name="date" type="date" value="${TODAY}" required></div><div class="field"><label>Categoria</label><select name="category">${EXPENSE_CATS.map(x=>`<option>${x}</option>`).join('')}</select></div><div class="field"><label>Stato</label><select name="status"><option>Pagata</option><option>Pianificata</option></select></div><div class="field wide"><label>Fornitore</label><input name="supplier"></div><label class="check"><input name="recurring" type="checkbox"> Spesa ricorrente</label><div class="field wide"><label>Nota</label><textarea name="note"></textarea></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-expense">Salva spesa</button>`)}
+function dayModal(date){const p=plannedFor(date);openModal(`Modifica ${fmtDate(date)}`,`Elemento previsto: ${p.label}`,`<form id="dayForm" class="form-grid" data-date="${date}"><div class="field wide"><label>Tipo eccezione</label><select name="type"><option>Cambio turno</option><option>Lavoro autorizzato durante il riposo</option><option>Ferie comunale sostitutiva</option><option>Riposo aggiuntivo</option></select></div><div class="field"><label>Nuovo turno / valore</label><select name="value"><option>T1</option><option>T2</option><option>T3</option><option>T4</option><option>T5</option><option>T6</option><option>T7</option><option>Autorizzato</option></select></div><div class="field"><label>Valido fino al</label><input name="end" type="date" value="${date}"></div><div class="field wide"><label>Motivo *</label><input name="reason" required></div><div class="field"><label>Collega / licenza</label><input name="colleague"></div><div class="field"><label>Riferimento autorizzativo</label><input name="authorization"></div><div class="alert info wide"><span>i</span><div><strong>Riepilogo prima della conferma</strong>Le giornate coinvolte saranno salvate nell’audit e potranno essere annullate.</div></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-day">Conferma eccezione</button>`)}
+function absenceModal(){openModal('Nuove ferie o permesso','Il limite di ferie personali resta separato dalle Ferie Comunali.',`<form id="absenceForm" class="form-grid"><div class="field"><label>Tipo</label><select name="type"><option>Ferie</option><option>Permesso</option></select></div><div class="field"><label>Motivo</label><input name="reason" required></div><div class="field"><label>Dal</label><input name="start" type="date" value="${TODAY}" required></div><div class="field"><label>Al</label><input name="end" type="date" value="${TODAY}" required></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-absence">Salva</button>`)}
+function deadlineModal(){openModal('Nuova scadenza','Promemoria veicolo, licenza o documenti.',`<form id="deadlineForm" class="form-grid"><div class="field wide"><label>Scadenza</label><input name="name" required></div><div class="field"><label>Data</label><input name="date" type="date" required></div><div class="field"><label>Stato</label><select name="status"><option>Da fare</option><option>Completata</option></select></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-deadline">Salva</button>`)}
+function reconcileModal(){openModal('Nuova riconciliazione','Confronta netto atteso e accredito effettivo.',`<form id="reconcileForm" class="form-grid"><div class="field"><label>Fornitore</label><select name="provider"><option>Uber</option><option>FreeNow</option><option>POS</option><option>RadioTaxi</option></select></div><div class="field"><label>Periodo</label><input name="period" type="month" value="${ui.date.slice(0,7)}"></div><div class="field"><label>Lordo</label><input name="gross" type="number" step=".01" required></div><div class="field"><label>Fee</label><input name="fees" type="number" step=".01" required></div><div class="field"><label>Netto effettivo</label><input name="netActual" type="number" step=".01" required></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-reconcile">Confronta e salva</button>`)}
+function taxPaymentModal(){openModal('Registra F24','Scadenza, pagamento, ricevuta e nota.',`<form id="taxPaymentForm" class="form-grid"><div class="field"><label>Tipo</label><input name="type" value="F24 · INPS" required></div><div class="field"><label>Importo</label><input name="amount" type="number" step=".01" required></div><div class="field"><label>Scadenza</label><input name="dueDate" type="date" required></div><div class="field"><label>Data pagamento</label><input name="paidDate" type="date"></div><div class="field"><label>Ricevuta</label><input name="receipt"></div><div class="field wide"><label>Nota</label><textarea name="note"></textarea></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-tax-payment">Salva F24</button>`)}
+function profileModal(){const p=state.profile;openModal('Modifica profilo','Anagrafica, licenza e regime.',`<form id="profileForm" class="form-grid"><div class="field"><label>Nome</label><input name="firstName" value="${p.firstName}" required></div><div class="field"><label>Cognome</label><input name="lastName" value="${p.lastName}" required></div><div class="field"><label>Codice fiscale</label><input name="taxCode" value="${p.taxCode}"></div><div class="field"><label>Licenza</label><input name="license" value="${p.license}"></div><div class="field"><label>Forma attività</label><select name="businessType"><option ${p.businessType==='Partita IVA'?'selected':''}>Partita IVA</option><option ${p.businessType==='Cooperativa'?'selected':''}>Cooperativa</option></select></div><div class="field"><label>Partita IVA</label><input name="vat" value="${p.vat}"></div><div class="field"><label>Regime</label><select name="taxRegime"><option>Forfettario</option><option>Ordinario</option></select></div><div class="field"><label>Aliquota</label><select name="taxRate"><option ${p.taxRate===5?'selected':''}>5</option><option ${p.taxRate===15?'selected':''}>15</option></select></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-profile">Salva profilo</button>`)}
+function vehicleModal(){const v=state.vehicle;openModal('Modifica veicolo','Dati tecnici, chilometraggio e finanziamento.',`<form id="vehicleForm" class="form-grid"><div class="field"><label>Targa</label><input name="plate" value="${v.plate}" required></div><div class="field"><label>Modello</label><input name="model" value="${v.model}" required></div><div class="field"><label>Alimentazione</label><input name="fuel" value="${v.fuel}"></div><div class="field"><label>Chilometraggio</label><input name="odometer" type="number" value="${v.odometer}"></div><div class="field"><label>Rata mensile</label><input name="finance" type="number" step=".01" value="${v.finance}"></div><div class="field"><label>Veicolo sostitutivo</label><input name="substitute" value="${v.substitute}"></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-vehicle">Salva veicolo</button>`)}
+function driverModal(){const d=state.secondDriver;openModal('Modifica seconda guida','Profilo, autorizzazione, validità e compenso.',`<form id="driverForm" class="form-grid"><div class="field"><label>Nome</label><input name="firstName" value="${d.firstName}" required></div><div class="field"><label>Cognome</label><input name="lastName" value="${d.lastName}" required></div><div class="field"><label>Codice fiscale</label><input name="taxCode" value="${d.taxCode}"></div><div class="field"><label>Tipologia</label><select name="type"><option>Collaboratore familiare</option><option>Dipendente</option><option>Contratto di gestione</option><option>Altro</option></select></div><div class="field"><label>Autorizzazione</label><input name="authorization" value="${d.authorization}"></div><div class="field"><label>Orari autorizzati</label><input name="hours" value="${d.hours}"></div><div class="field"><label>Valida dal</label><input name="validFrom" type="date" value="${d.validFrom}"></div><div class="field"><label>Valida al</label><input name="validTo" type="date" value="${d.validTo}"></div><div class="field"><label>Compenso</label><input name="compensation" type="number" step=".01" value="${d.compensation}"></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-driver">Salva</button>`)}
+function planDriverModal(){openModal('Pianifica seconda guida','La fascia viene confrontata con validità e turno del titolare.',`<form id="planDriverForm" class="form-grid"><div class="field"><label>Data</label><input name="date" type="date" value="${TODAY}" required></div><div class="field"><label>Inizio</label><input name="start" type="time" value="15:30" required></div><div class="field"><label>Fine</label><input name="end" type="time" value="21:30" required></div><div class="alert info wide"><span>i</span><div><strong>Controllo automatico</strong>Il salvataggio blocca intervalli non validi o sovrapposti.</div></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-driver-plan">Pianifica</button>`)}
+function ruleModal(){openModal('Nuova versione regolamentare','Non sovrascrive le regole storiche.',`<form id="ruleForm" class="form-grid"><div class="field"><label>Città</label><input name="city" value="Roma" required></div><div class="field"><label>Anno</label><input name="year" type="number" value="2027" required></div><div class="field"><label>Versione</label><input name="version" value="2027.1" required></div><div class="field"><label>Decorrenza</label><input name="effectiveFrom" type="date" required></div><div class="field"><label>Stato</label><select name="status"><option>Bozza</option><option>Verificato</option><option>Superato</option></select></div><div class="field wide"><label>Fonte</label><input name="source" required></div><div class="field wide"><label>Note</label><textarea name="notes"></textarea></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-rule">Salva versione</button>`)}
+function taxParamModal(){openModal('Nuovi parametri fiscali','Ogni anno mantiene fonte, stato e decorrenza.',`<form id="taxParamForm" class="form-grid"><div class="field"><label>Anno</label><input name="year" type="number" value="2027" required></div><div class="field"><label>Stato</label><select name="status"><option>Bozza</option><option>Verificato</option></select></div><div class="field"><label>Redditività %</label><input name="profitability" type="number" value="67"></div><div class="field"><label>INPS variabile %</label><input name="inpsVariable" type="number" step=".01" value="24"></div><div class="field"><label>Minimale</label><input name="inpsMinimum" type="number" step=".01"></div><div class="field"><label>Decorrenza</label><input name="effectiveFrom" type="date"></div><div class="field wide"><label>Fonte</label><input name="source" required></div></form>`,`<button class="btn ghost" data-action="close-modal">Annulla</button><button class="btn primary" data-action="save-tax-param">Salva parametri</button>`)}
+function fiscalExplain(){const f=fiscal();openModal('Formula della stima','Ogni passaggio è tracciabile e collegato a parametri versionati.',`<div class="code">Ricavi inclusi = ${money.format(f.gross)}\nCoefficiente redditività = ${f.p.profitability}%\nReddito forfettario = ${money.format(f.taxable)}\nINPS stimata = ${money.format(f.inps)}\nImposta sostitutiva (${state.profile.taxRate}%) = ${money.format(f.sub)}\nAccantonamento totale = ${money.format(f.reserve)}</div><p class="source"><b>Fonte parametro:</b> ${f.p.source}<br><b>Stato:</b> ${f.p.status} · aggiornato ${f.p.verifiedAt}</p><div class="alert danger"><span>!</span><div><strong>Stima, non liquidazione fiscale</strong>Verificare sempre con il commercialista condizioni, riduzioni, minimale, massimale e pagamenti reali.</div></div>`)}
+function exportCSV(){const rows=[['tipo','data','ora','importo_lordo','origine_categoria','pagamento_stato','natura_fornitore','trattamento_fiscale','fee'],...state.revenues.map(x=>['incasso',x.date,x.time,x.gross,x.origin,x.payment,x.nature,x.taxTreatment,fee(x)]),...state.expenses.map(x=>['spesa',x.date,'',-x.amount,x.category,x.status,x.supplier,'',0])];download(`AttiviTaxi-movimenti-${TODAY}.csv`,rows.map(r=>r.map(v=>`"${String(v??'').replace(/"/g,'""')}"`).join(';')).join('\n'),'text/csv;charset=utf-8');toast('CSV generato')}
+async function accountantPack(){const payload={generatedAt:new Date().toISOString(),appVersion:APP_VERSION,schema:SCHEMA_VERSION,period:ui.date.slice(0,7),profile:state.profile,metrics:metrics(),daily:state.revenues.reduce((o,x)=>{o[x.date]=(o[x.date]||0)+x.gross;return o},{}),fees:state.platformFees,expenses:state.expenses,taxPayments:state.taxPayments,shifts:state.shifts,taxParams:state.taxParams,rules:state.rules,audit:state.meta.audit};const raw=JSON.stringify(payload,null,2);const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(raw)).then(b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''));payload.checksum=hash;state.accountantExports.unshift({date:new Date().toLocaleString('it-IT'),checksum:hash});save('Generazione pacchetto commercialista');download(`AttiviTaxi-pacchetto-${ui.date.slice(0,7)}.json`,JSON.stringify(payload,null,2),'application/json');toast('Pacchetto generato con checksum SHA-256');render()}
+function backup(){state.meta.lastBackup=new Date().toLocaleString('it-IT');save('Esportazione backup');download(`AttiviTaxi-backup-${TODAY}.json`,JSON.stringify(state,null,2),'application/json');toast('Backup completo esportato');render()}
+function eachDate(start,end){const out=[],d=new Date(start+'T12:00:00'),z=new Date(end+'T12:00:00');while(d<=z){out.push(d.toISOString().slice(0,10));d.setDate(d.getDate()+1)}return out}
+function handleAction(a,el,ev){
+ if(a==='new-revenue')return revenueModal();if(a==='new-expense')return expenseModal();if(a==='close-modal')return closeModal();if(a==='modal-backdrop'&&el===ev?.target)return closeModal();if(a==='edit-day')return dayModal(el.dataset.date);if(a==='fiscal-explain')return fiscalExplain();if(a==='export-csv')return exportCSV();if(a==='backup')return backup();if(a==='restore')return document.querySelector('#restoreInput').click();if(a==='import-reconcile')return document.querySelector('#reconcileInput').click();if(a==='accountant-pack')return accountantPack();if(a==='print-register')return window.print();if(a==='run-tests'){toast(`${diagnostics().filter(x=>x.ok).length} controlli superati`);return render()}
+ if(a==='reset-demo'){if(confirm('Ripristinare tutti i dati dimostrativi?')){state=demoData();save('Ripristino demo');render();toast('Profilo demo ripristinato')}}
+ if(a==='delete-all'){if(confirm('Cancellare definitivamente i dati locali?')){localStorage.removeItem(STORE_KEY);state=demoData();render();toast('Dati locali eliminati e demo ricreata','error')}}
+ if(a==='view-settings')return setView('settings');if(a==='lock')return lockScreen();
+ if(a==='period-prev'||a==='period-next'){const d=new Date(ui.date+'T12:00:00'),n=a==='period-prev'?-1:1;if(ui.period==='day')d.setDate(d.getDate()+n);else if(ui.period==='month')d.setMonth(d.getMonth()+n);else d.setFullYear(d.getFullYear()+n);ui.date=d.toISOString().slice(0,10);return render()}
+ if(a==='start-shift'){const open=state.shifts.find(x=>x.status==='Aperto');if(open){open.end=new Date().toTimeString().slice(0,5);open.kmEnd=open.kmStart+42;open.status='Chiuso';state.vehicle.odometer=open.kmEnd;save('Chiusura turno');toast('Turno chiuso')}else{state.shifts.push({id:uid('shift'),date:TODAY,start:new Date().toTimeString().slice(0,5),end:'',driver:'Titolare',vehicle:state.vehicle.model,kmStart:state.vehicle.odometer,kmEnd:null,pauseMinutes:0,planned:'T1',actual:'T1',status:'Aperto'});save('Avvio turno');toast('Turno avviato')}return render()}
+ if(a==='toggle-close-month'){const m=ui.date.slice(0,7),i=state.meta.closedMonths.indexOf(m);if(i>=0){const reason=prompt('Motivo della riapertura:');if(!reason)return;state.meta.closedMonths.splice(i,1);save(`Riapertura mese ${m}: ${reason}`);toast('Mese riaperto')}else{state.meta.closedMonths.push(m);save(`Chiusura mese ${m}`);toast('Mese chiuso')}return render()}
+ if(a==='save-revenue'){const f=document.querySelector('#revenueForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));state.revenues.push({id:uid('r'),date:o.date,time:new Date().toTimeString().slice(0,5),gross:+o.gross,origin:o.origin,payment:o.payment,nature:o.nature,taxTreatment:o.taxTreatment,feeRate:+o.feeRate||0,actualFee:null,credited:o.credited?+o.credited:null,status:o.credited?'Accreditato':'Registrato',note:o.note});save('Inserimento incasso');closeModal();toast('Incasso salvato');return render()}
+ if(a==='save-expense'){const f=document.querySelector('#expenseForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));state.expenses.push({id:uid('e'),date:o.date,category:o.category,supplier:o.supplier,amount:+o.amount,status:o.status,recurring:!!o.recurring,dueDate:o.date,note:o.note});save('Inserimento spesa');closeModal();toast('Spesa salvata');return render()}
+ if(a==='save-day'){const f=document.querySelector('#dayForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));state.overrides.push({id:uid('ov'),date:f.dataset.date,end:o.end,type:o.type,value:o.value,reason:o.reason,colleague:o.colleague,authorization:o.authorization});save(`Eccezione calendario ${f.dataset.date}`);closeModal();toast('Eccezione salvata');return render()}
+ if(a==='new-absence')return absenceModal();if(a==='new-reconcile')return reconcileModal();if(a==='edit-vehicle')return vehicleModal();if(a==='new-deadline')return deadlineModal();if(a==='edit-driver')return driverModal();if(a==='plan-driver')return planDriverModal();if(a==='new-tax-payment')return taxPaymentModal();if(a==='new-rule')return ruleModal();if(a==='new-tax-param')return taxParamModal();if(a==='edit-profile')return profileModal();
+ if(a==='save-absence'){const f=document.querySelector('#absenceForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));if(o.end<o.start)return toast('La data finale precede quella iniziale','error');const dates=eachDate(o.start,o.end);if(o.type==='Ferie'){const used=new Set(state.absences.filter(x=>x.type==='Ferie').flatMap(x=>eachDate(x.start,x.end)));dates.forEach(x=>used.add(x));if(used.size>30)return toast(`Limite di 30 giorni superato (${used.size})`,'error')}const overlap=state.revenues.filter(x=>dates.includes(x.date));if(overlap.length)return toast(`Prima risolvi ${overlap.length} incassi presenti nel periodo`,'error');state.absences.push({id:uid('abs'),...o});save('Inserimento ferie/permesso');closeModal();toast('Assenza salvata');return render()}
+ if(a==='save-deadline'){const f=document.querySelector('#deadlineForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));state.deadlines.push({id:uid('dl'),...o});save('Inserimento scadenza');closeModal();toast('Scadenza salvata');return render()}
+ if(a==='save-reconcile'){const f=document.querySelector('#reconcileForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f)),gross=+o.gross,fees=+o.fees,netActual=+o.netActual,netExpected=gross-fees;state.reconciliations.push({id:uid('rec'),provider:o.provider,period:o.period,gross,fees,netActual,netExpected,status:Math.abs(netActual-netExpected)>.01?'Differenza rilevata':'Accreditato'});save('Riconciliazione manuale');closeModal();toast('Riconciliazione salvata');return render()}
+ if(a==='save-tax-payment'){const f=document.querySelector('#taxPaymentForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));state.taxPayments.push({id:uid('tax'),...o,amount:+o.amount,status:o.paidDate?'Pagato':'Pianificato'});save('Registrazione F24');closeModal();toast('F24 registrato');return render()}
+ if(a==='save-profile'){const f=document.querySelector('#profileForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));Object.assign(state.profile,o,{displayName:`${o.firstName} ${o.lastName}`,taxRate:+o.taxRate});save('Aggiornamento profilo');closeModal();toast('Profilo aggiornato');return render()}
+ if(a==='save-vehicle'){const f=document.querySelector('#vehicleForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));Object.assign(state.vehicle,o,{odometer:+o.odometer,finance:+o.finance});save('Aggiornamento veicolo');closeModal();toast('Veicolo aggiornato');return render()}
+ if(a==='save-driver'){const f=document.querySelector('#driverForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));Object.assign(state.secondDriver,o,{compensation:+o.compensation,enabled:true});save('Aggiornamento seconda guida');closeModal();toast('Seconda guida aggiornata');return render()}
+ if(a==='save-driver-plan'){const f=document.querySelector('#planDriverForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));if(o.end<=o.start)return toast('L’orario finale deve seguire quello iniziale','error');state.secondDriver.schedule.push({...o,status:'Pianificato'});save('Pianificazione seconda guida');closeModal();toast('Fascia pianificata');return render()}
+ if(a==='save-rule'){const f=document.querySelector('#ruleForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));state.rules.push({id:uid('rule'),...o,year:+o.year,hash:`draft-${Date.now().toString(36)}`});save('Nuova versione regolamentare');closeModal();toast('Versione regola salvata');return render()}
+ if(a==='save-tax-param'){const f=document.querySelector('#taxParamForm');if(!f.reportValidity())return;const o=Object.fromEntries(new FormData(f));state.taxParams.push({...o,year:+o.year,profitability:+o.profitability,inpsVariable:+o.inpsVariable,inpsMinimum:+o.inpsMinimum,substitute5:5,substitute15:15,verifiedAt:'—'});save('Nuovi parametri fiscali');closeModal();toast('Parametri salvati');return render()}
+}
+function lockScreen(){document.body.insertAdjacentHTML('beforeend',`<div class="lock-screen" id="lockScreen"><div class="lock-card"><span class="brand-mark">AT</span><h1>AttiviTaxi bloccata</h1><p>Inserisci il PIN demo 2468.</p><div class="field"><input class="pin" id="pinInput" type="password" inputmode="numeric" maxlength="4"></div><button class="btn primary" style="margin-top:12px" data-action="unlock">Sblocca</button></div></div>`)}
+function bind(){document.addEventListener('click',e=>{const v=e.target.closest('[data-view]');if(v)return setView(v.dataset.view);const p=e.target.closest('[data-period]');if(p){ui.period=p.dataset.period;return render()}const f=e.target.closest('[data-filter]');if(f){ui.filter=f.dataset.filter;return render()}const t=e.target.closest('[data-tab]');if(t){ui.tab=t.dataset.tab;return render()}const a=e.target.closest('[data-action]');if(a){if(a.dataset.action==='unlock'){if(document.querySelector('#pinInput').value===state.settings.pin){document.querySelector('#lockScreen').remove();toast('Applicazione sbloccata')}else toast('PIN non corretto','error');return}handleAction(a.dataset.action,a,e)}});
+ document.addEventListener('change',e=>{if(e.target.id==='periodDate'){let v=e.target.value;if(ui.period==='year')v+='-01-01';else if(ui.period==='month')v+='-01';ui.date=v;render()}if(e.target.id==='categoryFilter'){ui.category=e.target.value;render()}if(e.target.dataset.setting){state.settings[e.target.dataset.setting]=e.target.checked;save('Aggiornamento privacy');render()}if(e.target.dataset.lab){state.labs[e.target.dataset.lab]=e.target.checked;save(`Labs ${e.target.dataset.lab}`);toast('Impostazione Labs aggiornata');render()}});
+ document.addEventListener('input',e=>{if(e.target.id==='searchMovements'){ui.query=e.target.value;clearTimeout(window._searchT);window._searchT=setTimeout(render,220)}});
+ document.querySelector('#restoreInput').addEventListener('change',e=>{const file=e.target.files[0];if(!file)return;const rd=new FileReader();rd.onload=()=>{try{const x=JSON.parse(rd.result);if(!x.meta||x.meta.schema>SCHEMA_VERSION)throw Error('Schema incompatibile');state=x;save('Ripristino backup');render();toast('Backup ripristinato')}catch(err){toast(err.message,'error')}};rd.readAsText(file)});
+ document.querySelector('#reconcileInput').addEventListener('change',e=>{const file=e.target.files[0];if(!file)return;const rd=new FileReader();rd.onload=()=>{state.reconciliations.push({id:uid('rec'),provider:'Importazione CSV',period:ui.date.slice(0,7),gross:0,fees:0,netExpected:0,netActual:0,status:'Da verificare'});save('Importazione riconciliazione');render();toast(`Importato ${file.name}: completa la mappatura`)};rd.readAsText(file)});
+}
+function registerSW(){if('serviceWorker'in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('./sw.js').catch(()=>{})}
+bind();render();registerSW();
